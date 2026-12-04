@@ -145,6 +145,87 @@ async function editCheckpoint(title, description) {
   await Promise.resolve();
 }
 
+function dragCells(from, to, pointerType, clickAfter = true) {
+  const win = frame.contentWindow;
+  function send(type, i) {
+    const node = get(cell(i));
+    const rect = node.getBoundingClientRect();
+    node.dispatchEvent(new win.PointerEvent(type, {
+      bubbles: true, pointerId: 19, pointerType, isPrimary: true,
+      clientX: rect.x + rect.width / 2, clientY: rect.y + rect.height / 2,
+      detail: type === "click" ? 1 : 0,
+    }));
+  }
+  send("pointerdown", from);
+  send("pointermove", to);
+  send("pointerup", to);
+  if (clickAfter) send("click", to);
+}
+
+async function exerciseSelection() {
+  await loadFrame();
+  await openPuzzle(EMPTY_PUZZLE);
+  click(cell(0));
+  click(digit(7));
+  assert(pressed(cell(0)), "點數字面板保留選取");
+  const before = stepCount();
+  const selected = () => [...doc().querySelectorAll("#board [aria-pressed='true']")].map(node => Number(node.dataset.cell));
+  click("#board-meta");
+  eq(selected(), [], "點棋盤外取消選取");
+  assert(pressed(digit(7)), "取消選取保留高亮");
+  eq(stepCount(), before, "取消選取不新增歷史");
+
+  dragCells(10, 21, "mouse");
+  eq(selected(), [10, 11, 12, 19, 20, 21], "滑鼠拖曳框選矩形");
+  eq(stepCount(), before, "框選不新增歷史");
+  click(tool("center"));
+  click(digit(4));
+  for (const i of selected()) assert(hasLabel(i, "候選 4"), "數字面板可對框選範圍操作");
+  assert(!hasLabel(13, "候選 4"), "矩形外的格子維持原狀");
+
+  click(action("exports"));
+  click("#dialog-title");
+  eq(selected(), [10, 11, 12, 19, 20, 21], "操作對話框時保留選取");
+  click(`#dialog ${action("close-dialog")}`);
+  get(".board-frame").dispatchEvent(new frame.contentWindow.PointerEvent("click", {
+    bubbles: true, isPrimary: true, pointerType: "touch", detail: 1,
+  }));
+  eq(selected(), [], "觸控棋盤外時取消選取");
+  dragCells(27, 37, "touch", false);
+  eq(selected(), [], "未啟用多選時可在手機上滑動");
+  click(action("multi"));
+  dragCells(27, 37, "touch");
+  eq(selected(), [27, 28, 36, 37], "觸控多選時拖曳框選矩形");
+}
+
+async function exerciseCandidateFill() {
+  await loadFrame();
+  await openPuzzle(EXAMPLE);
+  click('[data-display="notes"]');
+  click(tool("corner"));
+  click(cell(2));
+  click(digit(7));
+  click(cell(3));
+  click(digit(8));
+  click(tool("center"));
+  click(digit(5));
+  click("#clear-entry");
+  click(tool("corner"));
+  click("#clear-entry");
+  click(tool("center"));
+  click(cell(5));
+  click(digit(2));
+
+  click(action("fill"));
+  assert(hasLabel(2, "候選 1、2、4，角落 7"), "補齊只有角落筆記的格子");
+  assert(hasLabel(3, "候選 2、6") && !hasLabel(3, "角落"), "中央清空且刪除角落後仍可補齊");
+  assert(get(`${cell(5)} .center-line`).textContent === "2", "保留手動輸入的中央候選");
+  click(action("undo"));
+  assert(!hasLabel(3, "候選"), "復原回到中央候選為空的狀態");
+  key("a", "KeyA");
+  assert(hasLabel(3, "候選 2、6"), "A 快捷鍵使用相同的補齊規則");
+}
+
 async function exerciseInterface() {
   await loadFrame();
   assert(doc().documentElement.scrollWidth <= frame.clientWidth + 1, "390px 不出現橫向捲動");
@@ -214,8 +295,12 @@ async function exerciseInterface() {
   eq(text("#elapsed"), paused, "歷史預覽期間不計時");
   pressDigit(5);
   assert(pressed(digit(5)) && get(`${cell(2)} [data-candidate="5"]`).classList.contains("highlight-mark"), "覆盤數字鍵只高亮小格");
+  const mark = () => get(`${cell(2)} [data-candidate="5"]`);
+  const candidateStyle = () => frame.contentWindow.getComputedStyle(mark());
+  assert(candidateStyle().backgroundImage.includes("255, 221, 87"), "已有手動染色的候選仍顯示琥珀色高亮");
   click('[data-nav="next"]');
   assert(hasLabel(2, "候選 5 染色 藍、綠"), "下一小步不跳過染色");
+  eq(candidateStyle().backgroundImage.match(/linear-gradient/g)?.length, 2, "高亮保留候選的多色底圖");
   click(action("leave-review"));
   eq(stepCount(), applied, "離開覆盤保留解題進度");
   assert(hasLabel(2, "候選 5 染色 藍、綠"), "離開覆盤恢復原盤面");
@@ -241,6 +326,7 @@ async function exerciseInterface() {
   click(cell(2));
   click(digit(3));
   assert(hasLabel(2, "填入 3") && get(cell(2)).classList.contains("highlight-value"), "填數和同步高亮");
+  assert(frame.contentWindow.getComputedStyle(get(cell(2))).backgroundImage.includes("255, 189, 49"), "大數字使用較深的琥珀底色");
   click(cell(1));
   assert(pressed(digit(3)), "點擊空格仍高亮前一數字");
   get(cell(1)).focus();
@@ -401,6 +487,8 @@ async function runTests() {
   const lines = [];
   for (const [name, test] of [
     ["空白 IndexedDB 完整往返｜逐路徑、逐盤面與逐步比較", exerciseEmptyDatabase],
+    ["滑鼠與觸控｜拖曳框選與點空白取消選取", exerciseSelection],
+    ["補齊未填候選｜中央空白、角落筆記、復原與快捷鍵", exerciseCandidateFill],
     ["手機寬度互動｜輸入、染色、高亮、方向鍵、大步、預覽與 SDN 匯入匯出", exerciseInterface],
   ]) {
     try { await test(); lines.push("PASS  " + name); }

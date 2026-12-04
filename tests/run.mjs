@@ -36,19 +36,30 @@ test("each of 81 cells has 20 distinct peers and immutable givens", () => {
   assert.equal(transact(board, { kind: "clear-value", cells: [0] }).board, board);
 });
 
-test("fills only uninitialized candidates by default and retains compatible colors on reset", () => {
+test("fills empty central candidates, preserves corner marks, and keeps compatible colors on reset", () => {
   const session = createSession(EXAMPLE);
   commit(session, { kind: "corner", cells: [2], digit: 7 }, 100);
+  commit(session, { kind: "corner", cells: [3], digit: 8 }, 100);
   commit(session, { kind: "candidate", cells: [3], digit: 5 }, 100);
-  commit(session, { kind: "candidate", cells: [3], digit: 5 }, 100);
+  commit(session, { kind: "clear-candidate", cells: [3] }, 100);
+  commit(session, { kind: "clear-corner", cells: [3] }, 100);
+  commit(session, { kind: "candidate", cells: [5], digit: 2 }, 100);
+  commit(session, markColor(5, 2, "blue"), 100);
+  const beforeFill = boardAt(session);
   commit(session, { kind: "auto-fill" }, 100);
   const filled = boardAt(session);
   assert.deepEqual(filled[2].cornerMarks, [7]);
   assert.deepEqual(filled[2].candidates, [1, 2, 4]);
-  assert.deepEqual(filled[3].candidates, []);
+  assert.deepEqual(filled[3].candidates, legalCandidates(beforeFill, 3));
+  assert.deepEqual(filled[3].cornerMarks, []);
   assert.ok(filled[3].candidatesInitialized);
+  assert.equal(filled[5], beforeFill[5]);
+  assert.equal(filled[0], beforeFill[0]);
   assert.equal(filled[40].value, null);
   assert.equal(filled[40].candidates.length, 1);
+  moveCursor(session, -1, 100);
+  assert.deepEqual(boardAt(session), beforeFill);
+  moveCursor(session, 1, 100);
   commit(session, markColor(2, 1, "red"), 100);
   commit(session, { kind: "candidate", cells: [2], digit: 9 }, 100);
   commit(session, markColor(2, 9, "green"), 100);
@@ -501,6 +512,36 @@ test("SDN round-trips every board, branch, time, checkpoint and audit event (rea
   }
 });
 
+test("SDN replays old fills and new fills in the same solve", async () => {
+  // Produced by the version-1 exporter, after clearing one central candidate.
+  const old = `@SDN1
+H{t=20261204T000000Z;ae=1;rv=1;dm=n;tl=normal;x=20261204T000001Z}
+P${EXAMPLE}
+_1 C+514
+_1 C014
+_1 K+713
+_1 C+216
+_1 F
+=17d106b8
+#2730468e
+@END`;
+  const { session } = await decodeSdn(old);
+  const oldBoard = boardAt(session);
+  assert.deepEqual(oldBoard[3].candidates, []);
+  assert.deepEqual(oldBoard[2].cornerMarks, [7]);
+  assert.match(encodeSdnText(session), /rv=1/);
+
+  assert.ok(commit(session, { kind: "auto-fill" }, 600, "2026-12-04T00:00:00.600Z"));
+  assert.deepEqual(boardAt(session)[3].candidates, legalCandidates(oldBoard, 3));
+  assert.deepEqual(boardAt(session)[5].candidates, [2]);
+  const text = encodeSdnText(session);
+  assert.match(text, /rv=2/);
+  assert.match(text, / F\n_1 FB\n/);
+  assertSameSolve((await decodeSdn(text)).session, session);
+  assertSameSolve((await decodeSdn(await encodeSdn(session, { packed: true }))).session, session);
+  await assert.rejects(decodeSdn(resign(text, body => body.replace("rv=2", "rv=1"))), /需要規則版本 2/);
+});
+
 test("SDN preserves selection order for candidate coloring and clearing", async () => {
   const source = createSession(EMPTY_PUZZLE, undefined, START);
   const add = (action, ms) => commit(source, action, ms, new Date(Date.parse(START) + ms).toISOString());
@@ -578,7 +619,7 @@ test("SDN rejects corrupt or invalid records atomically", async () => {
     [resign(text, body => body.replace("K-41314", "K-41314K-41314")), /目標與實際變更不符/],
     [resign(text, body => body.replace("V134", "V115")), /沒有改變盤面/],
     [resign(text, body => body.replace(/(?<=\})=[0-9a-f]{8}/, "=00000000")), /盤面雜湊不符/],
-    [resign(text, body => body.replace("rv=1", "rv=2")), /規則版本/],
+    [resign(text, body => body.replace("rv=1", "rv=3")), /規則版本/],
     [resign(text, body => body.replace("QX", "Q+b11Q+g11Q+y11Q+o11QX")), /四種/],
     [resign(text, body => body.replace("QX", "(QX)")), /不支援合併操作/],
     [resign(text, body => body.replace(/=[0-9a-f]{8}$/, "") + "R"), /無法執行/],

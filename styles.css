@@ -13,6 +13,9 @@
   --soft: #e9f3eb;
   --grid-ink: #324b3f;
   --danger: #9c2e36;
+  --highlight-value-fill: #ffbd31bf;
+  --highlight-mark-fill: #ffdd578c;
+  --highlight-ink: #432a05;
   --gutter: clamp(0.75rem, 3vw, 2rem);
   --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
@@ -115,14 +118,18 @@ kbd {
   user-select: none;
 }
 .board .cell {
+  --cell-base: white;
+  --highlight-fill: transparent;
   position: relative; display: grid; place-items: center;
   min-width: 0; min-height: 0; padding: 0;
   border: 0; border-radius: 0;
   border-right: 1px solid var(--rule); border-bottom: 1px solid var(--rule);
-  background: var(--cell-fill, white); color: #004b62;
+  background: linear-gradient(var(--highlight-fill), var(--highlight-fill)), var(--cell-fill, var(--cell-base));
+  color: #004b62;
   transition: none; touch-action: manipulation;
 }
-.board .cell.given { color: var(--ink); background: var(--cell-fill, #edf2eb); }
+.board.touch-multiselect { touch-action: none; }
+.board .cell.given { --cell-base: #edf2eb; color: var(--ink); }
 .board .cell:nth-child(3n):not(:nth-child(9n)) { border-right: 2px solid var(--grid-ink); }
 .board .cell:nth-child(9n) { border-right: 0; }
 .board .cell:nth-child(n+19):nth-child(-n+27),
@@ -131,13 +138,13 @@ kbd {
 .board .cell::after { content: ""; position: absolute; inset: 0; pointer-events: none; }
 /* Digit highlight uses fills only. The optional merged outline (--hl-outline) is
    drawn on the outer edges of each highlighted region, never between neighbours. */
-.board .cell.highlight-mark::after { box-shadow: var(--hl-outline, 0 0 0 0 transparent); background: #1a936c21; }
-.board .cell.highlight-value::after { box-shadow: var(--hl-outline, 0 0 0 0 transparent); background: #0a514032; }
+.board .cell.highlight-mark { --highlight-fill: var(--highlight-mark-fill); }
+.board .cell.highlight-value { --highlight-fill: var(--highlight-value-fill); }
+.board .cell:is(.highlight-mark, .highlight-value)::after { box-shadow: var(--hl-outline, 0 0 0 0 transparent); }
 .board .cell.conflict .value { color: #8e1528; text-decoration: underline wavy #ac243d 1.5px; text-underline-offset: 0.12em; }
 .board .cell.selected::after { box-shadow: inset 0 0 0 2px #006990, var(--hl-outline, 0 0 0 0 transparent); background: #007eac24; }
-.board .cell.selected.highlight-value::after { background: #0a514032; }
-.board .cell.selected.highlight-mark::after { background: #1a936c21; }
-.board .cell:hover:not(.selected) { background: var(--cell-fill, #eaf2e9); }
+.board .cell.selected:is(.highlight-value, .highlight-mark)::after { background: transparent; }
+.board .cell:hover:not(.selected) { --cell-base: #eaf2e9; }
 .board .cell:focus-visible { outline: 2px dashed #004b62; outline-offset: -4px; z-index: 1; }
 .value { font-size: clamp(1rem, 6.3cqw, 3.2rem); line-height: 1; font-weight: 650; }
 .given .value { font-weight: 780; }
@@ -154,14 +161,18 @@ kbd {
   font-size: clamp(0.62rem, 2.8cqw, 1.21rem); line-height: 1; font-weight: 650;
 }
 .center-line.dense { font-size: clamp(0.46rem, 1.9cqw, 0.9rem); }
-.note-highlight { color: #063d30; font-weight: 850; }
+.note-highlight { color: var(--highlight-ink); font-weight: 850; }
 .candidates { position: absolute; inset: 0; display: grid; grid-template: repeat(3, 1fr) / repeat(3, 1fr); }
 .candidate {
   position: relative; display: grid; place-items: center; line-height: 1;
   background: var(--mark-fill, transparent);
   color: #15392d; font-size: clamp(0.54rem, 2.45cqw, 1.1rem); font-weight: 650;
 }
-.candidate.highlight-mark { color: #063d30; background: var(--mark-fill, #1a936c2e); font-weight: 850; }
+.candidate.highlight-mark {
+  color: var(--highlight-ink);
+  background: linear-gradient(var(--highlight-mark-fill), var(--highlight-mark-fill)), var(--mark-fill, transparent);
+  font-weight: 850;
+}
 .candidate.selected-mark { box-shadow: inset 0 0 0 2px #006990; }
 .board-footer { min-height: 3.15rem; display: flex; align-items: center; gap: 0.5rem; justify-content: space-between; }
 .board-status { display: inline-flex; align-items: center; gap: 0.42rem; font-size: 0.87rem; color: var(--muted); }
@@ -186,6 +197,7 @@ kbd {
 button.compact { min-height: 2rem; padding: 0.25rem 0.5rem; font-size: 0.8rem; white-space: nowrap; }
 .digits { display: grid; grid-template-columns: repeat(9, minmax(0, 1fr)); gap: 0.22rem; }
 .digits button { font-family: var(--mono); font-size: 1.12rem; padding-inline: 0.15rem; }
+.digits button[aria-pressed="true"] { background: #ffe185; border-color: #ab7305; color: var(--highlight-ink); }
 .palette { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 0.28rem; }
 .palette button { background: var(--swatch); color: #182823; padding-inline: 0.15rem; }
 .palette button:hover:not(:disabled) { background: var(--swatch); border-color: #324b3f; }

@@ -59,7 +59,7 @@ export function highlightEdges(groupOf) {
 }
 
 const OUTLINE_SHADOWS = { top: "inset 0 2px 0 0", right: "inset -2px 0 0 0", bottom: "inset 0 -2px 0 0", left: "inset 2px 0 0 0" };
-const OUTLINE_COLORS = { value: "#0a5140", mark: "#2a9679" };
+const OUTLINE_COLORS = { value: "#765009", mark: "#a16d0a" };
 const NO_OUTLINE = "0 0 0 0 transparent";
 
 export function viewFor(display = "notes", tool = "normal") {

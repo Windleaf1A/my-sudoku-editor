@@ -147,7 +147,8 @@ export function transact(board, action, autoEliminate = true) {
   if (kind === "auto-fill") {
     for (const i of INDICES) {
       const cell = board[i];
-      if (cell.value !== null || (!action.all && cell.candidatesInitialized)) continue;
+      const hasCandidates = action.uninitializedOnly ? cell.candidatesInitialized : cell.candidates.length > 0;
+      if (cell.value !== null || (!action.all && hasCandidates)) continue;
       const candidates = legalCandidates(board, i);
       update(i, { candidates, candidateColors: updateColors(cell, candidates), candidatesInitialized: true }, "auto-fill");
     }

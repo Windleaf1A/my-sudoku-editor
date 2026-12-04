@@ -7,6 +7,7 @@ import { $, button, clearSelection, dateString, digitFromKey, effectiveTool, ele
   OUTLINES, pressed, renderBoard, selectAll, selectCell, selectMark, timeString, viewFor } from "./view.js";
 
 const cells = initBoard();
+const boardNode = $("board");
 const clock = createClock();
 const sessions = new Map();
 const dialog = $("dialog");
@@ -26,6 +27,8 @@ let liveMode = "checkpoints";
 let liveKey;
 let reviewNoteKey;
 let modifiers = {};
+let boardDrag;
+let skipDragClick = false;
 const OUTLINE_KEY = "my-sudoku-editor:highlight-outline";
 let outline = readOutline();
 
@@ -344,6 +347,7 @@ function renderTools(currentBoard) {
   const tool = currentTool();
   const coloring = edit && tool === "color";
   const candidateColor = isCandidateColor(view, tool);
+  boardNode.classList.toggle("touch-multiselect", edit && view.multi && !candidateColor);
   $("display-panel").hidden = screen === "editor";
   $("solve-panel").querySelector("h2").textContent = edit ? "解題工具" : screen === "editor" ? "輸入給定數字" : "盤面檢視";
   $("solve-panel").querySelector(".tools").hidden = !edit;
@@ -865,10 +869,65 @@ function clickCell(i, event) {
   if (screen !== "editor") highlightCell(i);
 }
 
+document.addEventListener("pointerdown", event => {
+  if (!event.isPrimary) return;
+  boardDrag = undefined;
+  skipDragClick = false;
+  if (!ready || dialog.open || event.button !== 0 || !canEdit()) return;
+  const cell = event.target.closest("#board [data-cell]");
+  if (!cell || (event.pointerType === "touch" && !view.multi) ||
+      isCandidateColor(view, currentTool(modifierKeys(event)))) return;
+  const start = Number(cell.dataset.cell);
+  boardDrag = { id: event.pointerId, start, end: start, x: event.clientX, y: event.clientY, active: false };
+});
+
+document.addEventListener("pointermove", event => {
+  const drag = boardDrag;
+  if (drag?.id !== event.pointerId || dialog.open || !canEdit()) return;
+  if (!drag.active && Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 4) return;
+  const rect = boardNode.getBoundingClientRect();
+  const axis = (position, start, size) => Math.min(8, Math.max(0, Math.floor((position - start) * 9 / size)));
+  const r = axis(event.clientY, rect.top + boardNode.clientTop, boardNode.clientHeight);
+  const c = axis(event.clientX, rect.left + boardNode.clientLeft, boardNode.clientWidth);
+  const end = r * 9 + c;
+  if (end === drag.end) return;
+  if (!drag.active) selectCell(view, drag.start);
+  drag.active = true;
+  drag.end = end;
+  selectCell(view, end, true);
+  render();
+});
+
+document.addEventListener("pointerup", event => {
+  if (boardDrag?.id !== event.pointerId) return;
+  if (boardDrag.active) {
+    skipDragClick = true;
+    if (!dialog.open && canEdit()) cells[boardDrag.end].focus({ preventScroll: true });
+  }
+  boardDrag = undefined;
+});
+
+document.addEventListener("pointercancel", event => {
+  if (boardDrag?.id === event.pointerId) boardDrag = undefined;
+});
+
 document.addEventListener("click", event => {
   if (!ready || dialogBusy) return;
-  const node = event.target.closest("button");
-  if (!node || node.disabled) return;
+  if (skipDragClick && event.detail > 0) {
+    skipDragClick = false;
+    return;
+  }
+  const { target } = event;
+  if (!(target instanceof Element)) return;
+  const node = target.closest("button");
+  if (!node) {
+    if (dialog.open || !view.selected.size ||
+        target.closest("#board, a, input, textarea, select, label, summary, [contenteditable], [role='button']")) return;
+    clearSelection(view);
+    render();
+    return;
+  }
+  if (node.disabled) return;
   const data = node.dataset;
   try {
     if (data.cell !== undefined) clickCell(Number(data.cell), event);
@@ -989,7 +1048,10 @@ function updateModifiers(next) {
 document.addEventListener("keyup", event => {
   if (ready) updateModifiers(dialog.open ? {} : modifierKeys(event));
 });
-window.addEventListener("blur", () => { if (ready) updateModifiers({}); });
+window.addEventListener("blur", () => {
+  boardDrag = undefined;
+  if (ready) updateModifiers({});
+});
 
 document.addEventListener("visibilitychange", () => {
   if (!ready) return;

@@ -10,7 +10,7 @@ import { activePath, audit, boardAt, changeCheckpoint, commit, createSession, mo
 import { TOOLS } from "./view.js";
 
 export const SDN_VERSION = 1;
-export const RULES_VERSION = 1;
+export const RULES_VERSION = 2;
 export const SDN_LIMITS = { bodyChars: 2_000_000, tokens: 200_000, textChars: 10_000 };
 const BEGIN = "@SDN1";
 const BEGIN_PACKED = "@SDN1Z";
@@ -23,6 +23,11 @@ const REASON = { manual: "m", review: "r", background: "b", editor: "e", "switch
 const REASON_OF = Object.fromEntries(Object.entries(REASON).map(([reason, letter]) => [letter, reason]));
 const DISPLAY = { notes: "n", grid: "g" };
 const DISPLAY_OF = { n: "notes", g: "grid" };
+const FILL_ACTIONS = {
+  F: { kind: "auto-fill", uninitializedOnly: true },
+  FA: { kind: "auto-fill", all: true },
+  FB: { kind: "auto-fill" },
+};
 
 const fail = message => { throw new Error(`SDN 格式錯誤：${message}。`); };
 const rc = i => `${Math.floor(i / 9) + 1}${i % 9 + 1}`;
@@ -130,8 +135,11 @@ export function operationFor(before, step) {
       return { op: `${field === "cornerMarks" ? "K" : "C"}0${list.map(rc).join("")}`, action: { kind: step.action, cells: list } };
     }
     case "auto-fill": {
-      const all = step.changes.some(change => before[change.cellIndex].candidatesInitialized);
-      return { op: all ? "FA" : "F", action: { kind: "auto-fill", all } };
+      // Legacy and current steps can coexist after an older solve is reopened.
+      for (const [op, action] of Object.entries(FILL_ACTIONS)) {
+        if (fieldEqual(transact(before, action).changes, step.changes)) return { op, action };
+      }
+      throw new Error("填候選步驟無法重現");
     }
     case "clear-all-colors":
       return { op: "QX", action: { kind: "clear-all-colors" } };
@@ -197,6 +205,7 @@ export function encodeSdnLines(session, { exportedAt = new Date().toISOString(),
   let active = 0;
   let ae;
   let initialAe;
+  let rulesVersion = 1;
   const body = [];
   const opFor = (path, index) => {
     const before = boardAt(session, path, index - 1);
@@ -230,6 +239,7 @@ export function encodeSdnLines(session, { exportedAt = new Date().toISOString(),
         const { op, flip } = opFor(session.paths[p], event.historyIndex);
         timeTo(event.elapsedMs, event.timestamp);
         if (flip) { ae = !ae; line.push(`S{ae=${ae ? 1 : 0}}`); }
+        if (op === "FB") rulesVersion = RULES_VERSION;
         line.push(op);
         cursors[p] = event.historyIndex;
         break;
@@ -278,7 +288,7 @@ export function encodeSdnLines(session, { exportedAt = new Date().toISOString(),
   const header = [
     `t=${compactTime(session.startedAt)}`,
     `ae=${(initialAe ?? session.settings.autoEliminate) ? 1 : 0}`,
-    `rv=${RULES_VERSION}`,
+    `rv=${rulesVersion}`,
     `dm=${DISPLAY[session.settings.display] ?? "n"}`,
     `tl=${session.settings.tool}`,
     `x=${compactTime(exportedAt)}`,
@@ -477,10 +487,11 @@ function tokenize(body) {
         } else fail(`位置 ${begin} 的標記操作無效`);
         break;
       }
-      case "F":
-        token = { type: "op", op: "F", all: peek() === "A" };
-        if (token.all) pos++;
+      case "F": {
+        const suffix = peek() === "A" || peek() === "B" ? body[pos++] : "";
+        token = { type: "op", op: "F" + suffix };
         break;
+      }
       case "Q":
       case "W": {
         const mode = body[pos++];
@@ -543,7 +554,9 @@ function actionFor(token) {
       const kind = token.op === "K" ? "corner" : "candidate";
       return token.mode === "0" ? { kind: `clear-${kind}`, cells: token.cells } : { kind, cells: token.cells, digit: token.digit };
     }
-    case "F": return { kind: "auto-fill", all: token.all };
+    case "F":
+    case "FB":
+    case "FA": return FILL_ACTIONS[token.op];
     case "QX": return { kind: "clear-all-colors" };
     case "Q": return token.mode === "0" ? { kind: "clear-color", target: "cell", cells: token.targets }
       : { kind: "color", target: "cell", cells: token.targets, color: token.color };
@@ -561,7 +574,6 @@ function canonicalOp(token) {
     case "V": return `V${rc(token.i)}${token.digit}`;
     case "C":
     case "K": return token.mode === "0" ? `${token.op}0${cells(token.cells)}` : `${token.op}${token.mode}${token.digit}${cells(token.cells)}`;
-    case "F": return token.all ? "FA" : "F";
     case "QX": return "QX";
     case "Q": return token.mode === "0" ? `Q0${cells(token.targets)}` : `Q${token.mode}${LETTER[token.color]}${cells(token.targets)}`;
     case "W": return token.mode === "0" ? `W0${marks(token.targets)}` : `W${token.mode}${LETTER[token.color]}${marks(token.targets)}`;
@@ -612,7 +624,8 @@ export function decodeSdnBody(body) {
   }
   if (values.pal !== undefined) warnings.push("此版本使用內建色票，略過 pal");
   if (!values.t) fail("標頭缺少開始時間 t");
-  if (Number(values.rv ?? RULES_VERSION) !== RULES_VERSION) fail(`不支援規則版本 rv=${values.rv}`);
+  const rulesVersion = Number(values.rv ?? 1);
+  if (rulesVersion !== 1 && rulesVersion !== RULES_VERSION) fail(`不支援規則版本 rv=${values.rv}`);
   if (!["0", "1", undefined].includes(values.ae)) fail("標頭 ae 必須是 0 或 1");
   const startedAt = parseCompactTime(values.t);
   const display = DISPLAY_OF[values.dm ?? "n"];
@@ -638,12 +651,14 @@ export function decodeSdnBody(body) {
       case "time": e += token.elapsed; w += token.elapsed; break;
       case "wall": w += token.amount; break;
       case "op": {
+        if (token.op === "FB" && rulesVersion === 1) fail(`${at(token)} 需要規則版本 2`);
         const path = activePath(session);
         const before = boardAt(session, path);
         let changed;
         try { changed = commit(session, actionFor(token), e * UNIT, timestamp()); }
         catch (error) { fail(`${at(token)}：${error.message}`); }
         if (!changed) fail(`${at(token)} 沒有改變盤面`);
+        if (FILL_ACTIONS[token.op]) break;
         const now = activePath(session);
         const step = now.steps[now.cursor - 1];
         let actual;
