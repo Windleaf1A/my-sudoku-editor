@@ -9,6 +9,6 @@
     "test": "node tests/run.mjs"
   },
   "engines": {
-    "node": ">=18"
+    "node": "^20.12.0 || >=21.2.0"
   }
 }

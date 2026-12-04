@@ -96,13 +96,22 @@ function migrateLabels(data) {
   data.schemaVersion = 2;
 }
 
-// Schema 3 adds checkpoint.updatedAt. Older records take the time of the last
-// matching checkpoint edit in the audit log, or the creation time.
+// Replay only checkpoint events. A new branch inherits the notes as they
+// existed at the fork, independently of later edits to either branch.
 function migrateCheckpointUpdates(data) {
-  const edits = new Map();
+  const updates = new Map();
   if (Array.isArray(data.auditLog)) {
     for (const event of data.auditLog) {
-      if (isRecord(event) && event.type === "checkpoint-edit") edits.set(`${event.pathId}:${event.historyIndex}`, event.timestamp);
+      if (!isRecord(event)) continue;
+      if (event.type === "fork") {
+        const parent = updates.get(event.from) ?? new Map();
+        updates.set(event.to, new Map([...parent].filter(([index]) => index <= event.historyIndex)));
+      } else if (["checkpoint-create", "checkpoint-edit", "checkpoint-remove"].includes(event.type)) {
+        if (!updates.has(event.pathId)) updates.set(event.pathId, new Map());
+        const notes = updates.get(event.pathId);
+        if (event.type === "checkpoint-remove") notes.delete(event.historyIndex);
+        else if (isTime(event.timestamp)) notes.set(event.historyIndex, event.timestamp);
+      }
     }
   }
   if (Array.isArray(data.paths)) {
@@ -110,8 +119,7 @@ function migrateCheckpointUpdates(data) {
       if (!Array.isArray(path?.checkpoints)) continue;
       for (const point of path.checkpoints) {
         if (!isRecord(point) || "updatedAt" in point) continue;
-        const edited = edits.get(`${path.id}:${point.historyIndex}`);
-        point.updatedAt = edited && Date.parse(edited) >= Date.parse(point.createdAt) ? edited : point.createdAt;
+        point.updatedAt = updates.get(path.id)?.get(point.historyIndex) ?? point.createdAt;
       }
     }
   }

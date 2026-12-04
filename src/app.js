@@ -1,7 +1,7 @@
 import { DIGITS, COLORS, EXAMPLE, EMPTY_PUZZLE, boardString, candidateText, coordinate, findConflicts,
   initialBoard, parsePuzzle } from "./board.js";
 import { activePath, audit, boardAt, changeCheckpoint, commit, createClock, createSession, moveCursor, reviewIndex } from "./history.js";
-import { importRecord, openStorage, sessionSummary } from "./storage.js";
+import { importRecord, openStorage, serializeSession, sessionSummary } from "./storage.js";
 import { detectFormat, encodeSdn } from "./sdn.js";
 import { $, button, clearSelection, dateString, digitFromKey, effectiveTool, element, initBoard, isCandidateColor, moveIndex, normalDigitIntent,
   OUTLINES, pressed, renderBoard, selectAll, selectCell, selectMark, timeString, viewFor } from "./view.js";
@@ -551,7 +551,23 @@ async function copy(text, label) {
   }
 }
 
+function suspendImportTimer() {
+  if (!session.timerRunning || suspendedForImport) return;
+  session.elapsedMs = clock.stop(session.elapsedMs);
+  suspendedForImport = true;
+  renderTimer();
+}
+
+function restoreImportTimer() {
+  const wasRunning = suspendedForImport;
+  suspendedForImport = false;
+  if (!wasRunning || document.hidden) return;
+  if (session.timerRunning) clock.start();
+  else if (session.autoPaused) resume("return");
+}
+
 function openPuzzleImport() {
+  suspendImportTimer();
   const input = element("textarea");
   input.id = "puzzle-input";
   input.placeholder = "貼上 81 個數字。用 0 或 . 代表空格。";
@@ -566,15 +582,15 @@ function openPuzzleImport() {
     const format = detectFormat(input.value);
     if (format === "sdn" || format === "sdn-packed" || format === "json") return importText(input.value);
     const puzzle = parsePuzzle(input.value);
+    suspendedForImport = false;
     dialog.close();
     newSession(puzzle);
-  });
+  }, restoreImportTimer);
   input.focus();
 }
 
 function openSessionImport() {
-  suspendedForImport = session.timerRunning;
-  if (suspendedForImport) session.elapsedMs = clock.stop(session.elapsedMs);
+  suspendImportTimer();
   const file = element("input");
   file.id = "session-file";
   file.type = "file";
@@ -585,19 +601,13 @@ function openSessionImport() {
   input.spellcheck = false;
   input.setAttribute("autocapitalize", "off");
   openDialog("匯入解題過程", [
-    field("選擇 .sdn 檔案（也接受舊版 .json）", file),
+    field("選擇 .sdn 或 .json 檔案", file),
     field("或貼上解題過程字串", input),
-    element("p", "匯入會建立獨立紀錄。匯入期間暫停有效解題計時，匯入後按「繼續」才開始計時。", "hint"),
+    element("p", "匯入會建立獨立紀錄。匯入期間暫停有效解題計時。", "hint"),
   ], [submitButton("匯入解題紀錄")], async () => {
     if (!file.files.length && !input.value.trim()) throw new Error("請選擇檔案或貼上解題過程字串。");
     await importText(file.files.length ? await file.files[0].text() : input.value);
-  }, () => {
-    if (suspendedForImport && !document.hidden) {
-      if (session.timerRunning) clock.start();
-      else if (session.autoPaused) resume("return");
-    }
-    suspendedForImport = false;
-  });
+  }, restoreImportTimer);
 }
 
 async function importText(text) {
@@ -606,16 +616,21 @@ async function importText(text) {
   suspendedForImport = false;
   dialog.close();
   enterSession(item);
-  const source = format === "json" ? "舊版 Session JSON" : "解題過程字串";
+  const source = format === "json" ? "Session JSON" : "解題過程字串";
   feedback(`已從${source}匯入完整解題紀錄。${warnings.join("；")}`);
 }
 
 function openExports() {
+  const backups = element("div", undefined, "button-row");
+  backups.append(button("下載 Session JSON", { action: "download-session-json" }),
+    button("複製 Session JSON", { action: "copy-session-json" }));
   openDialog("複製與匯出", [
     element("p", "解題過程字串包含完整步驟、時間、大步與封存分支，可在另一個瀏覽器匯入並覆盤。", "hint"),
     button("複製解題過程字串", { action: "copy-sdn" }, "primary"),
     button("下載 .sdn 檔", { action: "download-sdn" }),
     button("複製可讀版", { action: "copy-sdn-text" }),
+    element("p", "Session JSON 備份保留完整盤面、分支和毫秒時間。", "hint"),
+    backups,
     element("p", "以下格式只包含目前盤面，無法還原解題歷史。", "hint"),
     button("複製原始題目字串", { action: "copy-puzzle" }),
     button("複製此盤面的大數字字串", { action: "copy-board" }),
@@ -628,28 +643,38 @@ function exportSdn(packed) {
 }
 
 const pad = n => String(n).padStart(2, "0");
-function exportFileName(date = new Date()) {
+function exportFileName(extension, date = new Date()) {
   const day = `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}`;
-  return `sudoku-${day}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}.sdn`;
+  return `sudoku-${day}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}.${extension}`;
 }
 
-async function downloadSdn() {
-  const text = await exportSdn(true);
-  const url = URL.createObjectURL(new Blob([text + "\n"], { type: "text/plain;charset=utf-8" }));
+function exportSessionJson() {
+  return serializeSession({ ...session, elapsedMs: elapsed() });
+}
+
+function downloadRecord(text, extension, type, label) {
+  const url = URL.createObjectURL(new Blob([text + "\n"], { type }));
   const link = element("a");
   link.href = url;
-  link.download = exportFileName();
+  link.download = exportFileName(extension);
   document.body.append(link);
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
   dialog.close();
-  feedback("已下載解題過程檔。");
+  feedback(`已下載${label}。`);
 }
 
-// Runs an async export and reports failures instead of leaving the dialog silent.
-function exporting(task) {
-  return () => task().catch(error => { dialog.close(); feedback(`匯出失敗：${error.message}`, true); });
+function exporting(task, suggestBackup = false) {
+  return async () => {
+    dialogError("");
+    try { await task(); }
+    catch (error) {
+      const message = `匯出失敗：${error.message}${suggestBackup ? " 可以改用 Session JSON 備份。" : ""}`;
+      if (dialog.open) dialogError(message);
+      else feedback(message, true);
+    }
+  };
 }
 
 function openLibrary() {
@@ -807,9 +832,11 @@ const actions = {
   "copy-puzzle": () => copy(session.puzzle, "原始題目"),
   "copy-board": () => copy(boardString(board()), "盤面大數字"),
   "copy-candidates": () => copy(candidateText(board()), "候選盤面"),
-  "copy-sdn": exporting(async () => copy(await exportSdn(true), "解題過程字串")),
-  "copy-sdn-text": exporting(async () => copy(await exportSdn(false), "可讀版解題過程")),
-  "download-sdn": exporting(downloadSdn),
+  "copy-sdn": exporting(async () => copy(await exportSdn(true), "解題過程字串"), true),
+  "copy-sdn-text": exporting(async () => copy(await exportSdn(false), "可讀版解題過程"), true),
+  "download-sdn": exporting(async () => downloadRecord(await exportSdn(true), "sdn", "text/plain;charset=utf-8", "解題過程檔"), true),
+  "copy-session-json": exporting(() => copy(exportSessionJson(), " Session JSON")),
+  "download-session-json": exporting(() => downloadRecord(exportSessionJson(), "json", "application/json", " Session JSON")),
   "clear-highlight": () => { view.highlight = null; },
   restart: () => newSession(session.puzzle),
   review: () => enterReview(),

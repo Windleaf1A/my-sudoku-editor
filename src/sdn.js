@@ -286,7 +286,11 @@ export function encodeSdnLines(session, { exportedAt = new Date().toISOString(),
   body.push(`H{${header.join(";")}}`, `P${session.puzzle}`, ...lines);
   const canonical = canonicalize(body.join("\n"));
   const checksum = `#${crc32(canonical)}`;
-  return { lines: [...body, checksum], canonical: canonical + checksum };
+  const payload = canonical + checksum;
+  if (payload.length > SDN_LIMITS.bodyChars) fail(`超過 ${SDN_LIMITS.bodyChars} 字元上限`);
+  // Check the same token and note limits that will apply when importing this file.
+  tokenize(payload);
+  return { lines: [...body, checksum], canonical: payload };
 }
 
 export function encodeSdnText(session, options) {
@@ -296,21 +300,27 @@ export function encodeSdnText(session, options) {
 
 export async function encodeSdn(session, options = {}) {
   if (!options.packed) return encodeSdnText(session, options);
-  const { canonical } = encodeSdnLines(session, options);
-  const bytes = await deflate(new TextEncoder().encode(canonical));
-  return `${BEGIN_PACKED}${toBase64Url(bytes)}${END}`;
+  const { lines, canonical } = encodeSdnLines(session, options);
+  const bytes = new TextEncoder().encode(canonical);
+  const compressor = rawCompression(globalThis.CompressionStream);
+  if (!compressor || bytes.length > SDN_LIMITS.bodyChars) return [BEGIN, ...lines, END].join("\n");
+  const stream = new Blob([bytes]).stream().pipeThrough(compressor);
+  const packed = new Uint8Array(await new Response(stream).arrayBuffer());
+  return `${BEGIN_PACKED}${toBase64Url(packed)}${END}`;
 }
 
 // ---------------------------------------------------------------------------
 // Compression (native CompressionStream, no dependencies)
 
-async function deflate(bytes) {
-  const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream("deflate-raw"));
-  return new Uint8Array(await new Response(stream).arrayBuffer());
+function rawCompression(Stream) {
+  if (typeof Stream !== "function") return null;
+  try { return new Stream("deflate-raw"); } catch { return null; }
 }
 
 async function inflate(bytes, limit) {
-  const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate-raw")).getReader();
+  const decompressor = rawCompression(globalThis.DecompressionStream);
+  if (!decompressor) fail("瀏覽器無法解壓縮這份紀錄，請使用可讀版 SDN 或 Session JSON");
+  const reader = new Blob([bytes]).stream().pipeThrough(decompressor).getReader();
   const chunks = [];
   let size = 0;
   try {
@@ -544,23 +554,17 @@ function actionFor(token) {
 }
 
 // Canonical spelling of an operation token: targets in the listed order, without duplicates.
-// Candidate-color targets of one cell are grouped in digit order, as the reducer records them.
 function canonicalOp(token) {
-  const sortCells = list => [...new Set(list)].map(rc).join("");
-  const sortMarks = list => {
-    const unique = [...new Map(list.map(t => [`${t.i}:${t.digit}`, t])).values()];
-    const cellOrder = [...new Set(unique.map(t => t.i))];
-    return unique.sort((a, b) => cellOrder.indexOf(a.i) - cellOrder.indexOf(b.i) || a.digit - b.digit)
-      .map(t => rc(t.i) + t.digit).join("");
-  };
+  const cells = list => [...new Set(list)].map(rc).join("");
+  const marks = list => [...new Set(list.map(({ i, digit }) => rc(i) + digit))].join("");
   switch (token.op) {
     case "V": return `V${rc(token.i)}${token.digit}`;
     case "C":
-    case "K": return token.mode === "0" ? `${token.op}0${sortCells(token.cells)}` : `${token.op}${token.mode}${token.digit}${sortCells(token.cells)}`;
+    case "K": return token.mode === "0" ? `${token.op}0${cells(token.cells)}` : `${token.op}${token.mode}${token.digit}${cells(token.cells)}`;
     case "F": return token.all ? "FA" : "F";
     case "QX": return "QX";
-    case "Q": return token.mode === "0" ? `Q0${sortCells(token.targets)}` : `Q${token.mode}${LETTER[token.color]}${sortCells(token.targets)}`;
-    case "W": return token.mode === "0" ? `W0${sortMarks(token.targets)}` : `W${token.mode}${LETTER[token.color]}${sortMarks(token.targets)}`;
+    case "Q": return token.mode === "0" ? `Q0${cells(token.targets)}` : `Q${token.mode}${LETTER[token.color]}${cells(token.targets)}`;
+    case "W": return token.mode === "0" ? `W0${marks(token.targets)}` : `W${token.mode}${LETTER[token.color]}${marks(token.targets)}`;
     default: return "";
   }
 }

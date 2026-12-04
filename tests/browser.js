@@ -1,7 +1,7 @@
 import { EMPTY_PUZZLE, EXAMPLE, fieldEqual, findConflicts } from "../src/board.js";
 import { activePath, boardAt, reviewIndex } from "../src/history.js";
-import { importRecord, importSession, openStorage, serializeSession } from "../src/storage.js";
-import { decodeSdn, encodeSdn } from "../src/sdn.js";
+import { deserializeSession, importRecord, importSession, openStorage, serializeSession } from "../src/storage.js";
+import { decodeSdn, encodeSdn, SDN_LIMITS } from "../src/sdn.js";
 import { completedFixture, withBranches } from "./fixtures.js";
 
 const frame = document.querySelector("#app");
@@ -136,11 +136,6 @@ async function openPuzzle(value) {
   get("#puzzle-input").value = value;
   formSubmit();
   await until(() => !get("#dialog").open, "匯入題目");
-}
-
-function openSession() {
-  click(action("import"));
-  click(`#dialog ${action("import-session")}`);
 }
 
 async function editCheckpoint(title, description) {
@@ -293,8 +288,14 @@ async function exerciseInterface() {
   key("l", "KeyL");
   assert(get("#live-history").open === wasOpen, "再按 L 恢復解題過程");
 
-  openSession();
+  click(action("import"));
   const beforeImport = text("#elapsed");
+  get("#puzzle-input").value = "@SDN1 H{t=x} @END";
+  formSubmit();
+  await until(() => !get("#dialog-error").hidden, "匯入題目框顯示 SDN 錯誤");
+  await sleep(1150);
+  eq(text("#elapsed"), beforeImport, "從匯入題目貼上時暫停計時");
+  click(`#dialog ${action("import-session")}`);
   get("#session-input").value = "@SDN1 H{t=x} @END";
   formSubmit();
   await until(() => !get("#dialog-error").hidden, "損壞的 SDN 顯示錯誤");
@@ -330,9 +331,14 @@ async function exerciseInterface() {
   eq(exported.completedAt, finished.completedAt, "保留第一次完成時間");
 
   let file;
+  let fileName;
   const createURL = win.URL.createObjectURL;
   win.URL.createObjectURL = blob => { file = blob; return createURL.call(win.URL, blob); };
-  doc().addEventListener("click", event => { if (event.target.matches("a[download]")) event.preventDefault(); });
+  doc().addEventListener("click", event => {
+    if (!event.target.matches("a[download]")) return;
+    fileName = event.target.download;
+    event.preventDefault();
+  });
   click(action("exports"));
   click(action("download-sdn"));
   await until(() => file, "下載解題過程檔");
@@ -344,6 +350,25 @@ async function exerciseInterface() {
   await until(() => copied, "複製可讀版");
   assert(copied.startsWith("@SDN1\n") && copied.includes("{覆盤修訂|完成後可直接編輯\\n不用移動盤面}"), "可讀版含大步文字");
   checkSdnRoundTrip(exported, (await decodeSdn(copied)).session);
+
+  const longNote = "長".repeat(SDN_LIMITS.textChars + 1);
+  click('#review-note-list [data-checkpoint-index="1"]');
+  await editCheckpoint("長筆記", longNote);
+  click(action("exports"));
+  click(action("copy-sdn"));
+  await until(() => !get("#dialog-error").hidden, "SDN 匯出提早提示字數上限");
+  assert(get("#dialog").open && text("#dialog-error").includes("Session JSON"), "匯出對話框提供備份方式");
+  copied = undefined;
+  click(action("copy-session-json"));
+  await until(() => copied && !get("#dialog").open, "從覆盤複製 Session JSON");
+  const exactBackup = deserializeSession(copied);
+  eq(activePath(exactBackup).checkpoints[0].description, longNote, "Session JSON 保留長筆記全文");
+  eq(activePath(exactBackup).cursor, 2, "Session JSON 保留完整解題進度");
+  file = undefined;
+  click(action("exports"));
+  click(action("download-session-json"));
+  await until(() => file && fileName?.endsWith(".json"), "下載 Session JSON 檔");
+  eq(deserializeSession(await file.text()), exactBackup, "下載與複製的 JSON 保留相同資料");
 
   click(action("import"));
   get("#puzzle-input").value = await encodeSdn(withBranches(), { packed: true });

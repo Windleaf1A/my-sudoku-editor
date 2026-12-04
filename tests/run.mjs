@@ -360,6 +360,25 @@ test("checkpoint updatedAt follows edits; cancelled and identical edits keep it"
   assert.equal(point2.updatedAt, point2.createdAt, "v2 without edits uses createdAt");
 });
 
+test("v2 checkpoint migration keeps the edit inherited at the fork", () => {
+  const session = createSession(EMPTY_PUZZLE, undefined, START);
+  const at = ms => new Date(Date.parse(START) + ms).toISOString();
+  commit(session, cellColor([0], "red"), 100, at(100));
+  changeCheckpoint(session, cp("原標題"), 200, at(200));
+  changeCheckpoint(session, cp("分岔前修改"), 300, at(300));
+  commit(session, cellColor([1], "red"), 400, at(400));
+  moveCursor(session, -1, 500);
+  commit(session, cellColor([2], "green"), 600, at(600));
+  changeCheckpoint(session, cp("母分支後來的修改"), 700, at(700), 1, session.paths[0].id);
+
+  const old = JSON.parse(serializeSession(session));
+  old.schemaVersion = 2;
+  for (const path of old.paths) for (const point of path.checkpoints) delete point.updatedAt;
+  const restored = deserializeSession(JSON.stringify(old));
+  assert.deepEqual(restored.paths.map(path => path.checkpoints[0].updatedAt), [at(700), at(300)]);
+  assert.deepEqual(restored.paths.map(path => path.checkpoints[0].title), ["母分支後來的修改", "分岔前修改"]);
+});
+
 // ---------------------------------------------------------------------------
 // SDN
 
@@ -479,6 +498,48 @@ test("SDN round-trips every board, branch, time, checkpoint and audit event (rea
       assert.deepEqual(warnings, []);
       assertSameSolve(session, source);
     }
+  }
+});
+
+test("SDN preserves selection order for candidate coloring and clearing", async () => {
+  const source = createSession(EMPTY_PUZZLE, undefined, START);
+  const add = (action, ms) => commit(source, action, ms, new Date(Date.parse(START) + ms).toISOString());
+  add({ kind: "candidate", cells: [0], digit: 7 }, 100);
+  add({ kind: "candidate", cells: [0, 1], digit: 2 }, 200);
+  const candidates = [{ i: 0, digit: 7 }, { i: 1, digit: 2 }, { i: 0, digit: 2 }];
+  add({ kind: "color", target: "candidate", candidates, color: "green" }, 300);
+  add({ kind: "clear-color", target: "candidate", candidates }, 400);
+
+  const text = encodeSdnText(source);
+  assert.match(text, /W\+g117122112/);
+  assert.match(text, /W0117122112/);
+  for (const record of [text, await encodeSdn(source, { packed: true })]) {
+    assertSameSolve((await decodeSdn(record)).session, source);
+  }
+});
+
+test("SDN checks note lengths on export and Session JSON preserves long notes", async () => {
+  const source = createSession(EMPTY_PUZZLE, undefined, START);
+  const max = "字".repeat(SDN_LIMITS.textChars);
+  changeCheckpoint(source, cp("長筆記", max), 100, "2026-12-04T00:00:00.100Z");
+  assertSameSolve((await decodeSdn(await encodeSdn(source, { packed: true }))).session, source);
+
+  changeCheckpoint(source, cp("長筆記", max + "字"), 137, "2026-12-04T00:00:00.137Z");
+  assert.throws(() => encodeSdnText(source), /文字超過/);
+  await assert.rejects(encodeSdn(source, { packed: true }), /文字超過/);
+  assert.deepEqual(deserializeSession(serializeSession(source)), source);
+});
+
+test("SDN uses readable text when raw compression is unavailable", async () => {
+  const original = globalThis.CompressionStream;
+  try {
+    globalThis.CompressionStream = class { constructor() { throw new TypeError("Unsupported format"); } };
+    const source = withBranches();
+    const readable = await encodeSdn(source, { packed: true });
+    assert.ok(readable.startsWith("@SDN1\n"));
+    assertSameSolve((await decodeSdn(readable)).session, source);
+  } finally {
+    globalThis.CompressionStream = original;
   }
 });
 
