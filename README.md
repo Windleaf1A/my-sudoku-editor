@@ -2,6 +2,8 @@
 
 用於手動推理與覆盤的 9 × 9 數獨編輯器。盤面和解題歷史自動保存在目前瀏覽器的 IndexedDB。使用 Session JSON 可在另一個瀏覽器或裝置繼續同一題。
 
+[在 GitHub Pages 開啟數獨工作台](https://windleaf1a.github.io/my-sudoku-editor/)
+
 ## 啟動與測試
 
 使用 Node.js 15 或更新版本。專案無第三方套件。
