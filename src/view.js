@@ -35,6 +35,33 @@ export function normalDigitIntent(board, selected, readOnly = false) {
   return board[selected.values().next().value].given === null ? "place" : "given";
 }
 
+const ARROWS = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
+
+// Arrow keys wrap within the same row or column: up from r1 reaches r9, right from c9 reaches c1.
+export function moveIndex(i, key) {
+  const [dr, dc] = ARROWS[key] ?? [0, 0];
+  const r = (Math.floor(i / 9) + dr + 9) % 9;
+  const c = (i % 9 + dc + 9) % 9;
+  return r * 9 + c;
+}
+
+export const OUTLINES = ["none", "merged"];
+
+// Edge sides of each cell that border a cell outside its highlight group.
+// Neighbours across the board edge do not wrap; the board border counts as outside.
+export function highlightEdges(groupOf) {
+  const sides = [["top", -9, i => i >= 9], ["right", 1, i => i % 9 !== 8], ["bottom", 9, i => i < 72], ["left", -1, i => i % 9 !== 0]];
+  return INDICES.map(i => {
+    const group = groupOf[i];
+    if (!group) return [];
+    return sides.filter(([, step, inside]) => !inside(i) || groupOf[i + step] !== group).map(([side]) => side);
+  });
+}
+
+const OUTLINE_SHADOWS = { top: "inset 0 2px 0 0", right: "inset -2px 0 0 0", bottom: "inset 0 -2px 0 0", left: "inset 2px 0 0 0" };
+const OUTLINE_COLORS = { value: "#0a5140", mark: "#2a9679" };
+const NO_OUTLINE = "0 0 0 0 transparent";
+
 export function viewFor(display = "notes", tool = "normal") {
   return {
     display,
@@ -42,6 +69,7 @@ export function viewFor(display = "notes", tool = "normal") {
     selected: new Set(),
     marks: new Map(),
     anchor: null,
+    focus: null,
     allSelected: false,
     multi: false,
     highlight: null,
@@ -56,6 +84,7 @@ export function clearSelection(view) {
   view.selected.clear();
   view.marks.clear();
   view.anchor = null;
+  view.focus = null;
   view.allSelected = false;
 }
 
@@ -64,6 +93,7 @@ export function selectAll(view) {
   view.marks.clear();
   view.allSelected = true;
   view.anchor ??= 0;
+  view.focus ??= view.anchor;
 }
 
 export function selectCell(view, i, extend = false, toggle = false) {
@@ -72,6 +102,7 @@ export function selectCell(view, i, extend = false, toggle = false) {
     extend = false;
   }
   view.marks.clear();
+  view.focus = i;
   if (extend && view.anchor !== null) {
     const startRow = Math.min(Math.floor(view.anchor / 9), Math.floor(i / 9));
     const endRow = Math.max(Math.floor(view.anchor / 9), Math.floor(i / 9));
@@ -84,6 +115,7 @@ export function selectCell(view, i, extend = false, toggle = false) {
   } else if (toggle && view.selected.has(i)) {
     view.selected.delete(i);
     view.anchor = view.selected.values().next().value ?? null;
+    view.focus = view.anchor;
   } else {
     if (!toggle) view.selected.clear();
     view.selected.add(i);
@@ -99,6 +131,7 @@ export function selectMark(view, i, digit, multiple = false) {
   else view.marks.set(key, { i, digit });
   view.selected = new Set([...view.marks.values()].map(mark => mark.i));
   view.anchor = i;
+  view.focus = i;
 }
 
 export const isCandidateColor = (view, tool = view.tool) => tool === "color" && view.display === "grid" && view.colorTarget === "candidate";
@@ -159,19 +192,33 @@ export function initBoard() {
   return cells;
 }
 
-export function renderBoard(cells, board, view, conflicts, tool) {
-  const focusIndex = view.anchor ?? 0;
+export function highlightGroups(board, view) {
+  return board.map(cell => {
+    if (view.highlight === null) return null;
+    if (cell.value === view.highlight) return "value";
+    const marked = cell.value === null && view.display === "notes" &&
+      (cell.candidates.includes(view.highlight) || cell.cornerMarks.includes(view.highlight));
+    return marked ? "mark" : null;
+  });
+}
+
+export function renderBoard(cells, board, view, conflicts, tool, outline = "none") {
+  const focusIndex = view.focus ?? view.anchor ?? 0;
+  const groups = highlightGroups(board, view);
+  const edges = outline === "merged" ? highlightEdges(groups) : null;
   for (const [i, cell] of board.entries()) {
     const node = cells[i];
     const selected = view.selected.has(i);
     const conflict = conflicts.has(i);
-    const marked = view.highlight !== null && cell.value === null && view.display === "notes" &&
-      (cell.candidates.includes(view.highlight) || cell.cornerMarks.includes(view.highlight));
+    const marked = groups[i] === "mark";
     node.classList.toggle("selected", selected);
     node.classList.toggle("given", cell.given !== null);
     node.classList.toggle("conflict", conflict);
     node.classList.toggle("highlight-mark", marked);
-    node.classList.toggle("highlight-value", view.highlight !== null && cell.value === view.highlight);
+    node.classList.toggle("highlight-value", groups[i] === "value");
+    const sides = edges?.[i] ?? [];
+    node.style.setProperty("--hl-outline", sides.length
+      ? sides.map(side => `${OUTLINE_SHADOWS[side]} ${OUTLINE_COLORS[groups[i]]}`).join(", ") : NO_OUTLINE);
     node.style.setProperty("--cell-fill", fillColors(cell.cellColors));
     node.tabIndex = i === focusIndex ? 0 : -1;
     node.setAttribute("aria-pressed", selected);

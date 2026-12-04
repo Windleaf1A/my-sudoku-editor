@@ -57,16 +57,6 @@
           </div>
         </div>
         <div id="feedback" class="feedback" role="status" aria-live="polite"></div>
-        <details id="live-history" class="live-history">
-          <summary>解題過程 <span id="live-count" class="mono"></span></summary>
-          <div class="live-history-body">
-            <div class="segments" aria-label="歷史顯示方式">
-              <button type="button" data-history-mode="checkpoints" aria-pressed="true">大步</button>
-              <button type="button" data-history-mode="steps" aria-pressed="false">全部小步</button>
-            </div>
-            <div id="live-entries"></div>
-          </div>
-        </details>
       </section>
 
       <aside class="controls" aria-label="數獨操作">
@@ -98,7 +88,10 @@
                 <button type="button" data-action="clear-colors">清除全部染色</button>
               </div>
             </div>
-            <p id="tool-hint" class="hint"></p>
+            <div class="hint-row">
+              <p id="tool-hint" class="hint"></p>
+              <button type="button" data-action="clear-highlight" id="clear-highlight" class="quiet compact">清除高亮</button>
+            </div>
             <div id="digits" class="digits" aria-label="數字面板"></div>
             <div id="selection-actions" class="button-row tool-actions">
               <button type="button" data-action="clear" id="clear-entry">清除</button>
@@ -127,6 +120,16 @@
           </div>
           <div class="checkpoint-list" id="solve-checkpoints" hidden></div>
         </section>
+        <details id="live-history" class="live-history">
+          <summary>解題過程 <span id="live-count" class="mono"></span></summary>
+          <div class="live-history-body">
+            <div class="segments" aria-label="歷史顯示方式">
+              <button type="button" data-history-mode="checkpoints" aria-pressed="true">大步</button>
+              <button type="button" data-history-mode="steps" aria-pressed="false">全部小步</button>
+            </div>
+            <div id="live-entries"></div>
+          </div>
+        </details>
 
         <section class="control-card" id="editor-panel" hidden>
           <h2>題目字串</h2>

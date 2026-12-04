@@ -1,6 +1,7 @@
 import { EMPTY_PUZZLE, EXAMPLE, fieldEqual, findConflicts } from "../src/board.js";
 import { activePath, boardAt, reviewIndex } from "../src/history.js";
-import { deserializeSession, importSession, openStorage, serializeSession } from "../src/storage.js";
+import { importRecord, importSession, openStorage, serializeSession } from "../src/storage.js";
+import { decodeSdn, encodeSdn } from "../src/sdn.js";
 import { completedFixture, withBranches } from "./fixtures.js";
 
 const frame = document.querySelector("#app");
@@ -35,6 +36,30 @@ function checkRoundTrip(source, restored) {
   }
 }
 
+// SDN keeps times to 0.1 s and gives steps new IDs; boards, branches, notes and navigation must match exactly.
+function checkSdnRoundTrip(source, restored) {
+  eq(restored.paths.length, source.paths.length, "分支數");
+  eq(restored.paths.findIndex(path => path.id === restored.activePathId),
+    source.paths.findIndex(path => path.id === source.activePathId), "目前路徑");
+  eq(Boolean(restored.completedAt), Boolean(source.completedAt), "完成狀態");
+  for (const [p, path] of source.paths.entries()) {
+    const target = restored.paths[p];
+    eq(target.cursor, path.cursor, `路徑 ${p} 的進度`);
+    eq(target.checkpoints.map(point => [point.historyIndex, point.title, point.description]),
+      path.checkpoints.map(point => [point.historyIndex, point.title, point.description]), `路徑 ${p} 的大步`);
+    for (let i = 0; i <= path.steps.length; i++) {
+      eq(boardAt(restored, target, i), boardAt(source, path, i), `路徑 ${p} 的盤面 ${i}`);
+      if (i) {
+        eq(target.steps[i - 1].changes, path.steps[i - 1].changes, `路徑 ${p} 第 ${i} 步的變更`);
+        assert(Math.abs(target.steps[i - 1].elapsedMs - path.steps[i - 1].elapsedMs) <= 50, `路徑 ${p} 第 ${i} 步的時間`);
+      }
+      for (const direction of ["first", "prev-point", "prev", "next", "next-point", "last"]) {
+        eq(reviewIndex(target, i, direction), reviewIndex(path, i, direction), `路徑 ${p} 的導航 ${direction}`);
+      }
+    }
+  }
+}
+
 async function exerciseEmptyDatabase() {
   const name = "sudoku-round-trip-" + crypto.randomUUID();
   let storage = await openStorage(indexedDB, name);
@@ -52,14 +77,22 @@ async function exerciseEmptyDatabase() {
     const done = completedFixture();
     const savedDone = await importSession(serializeSession(done), storage);
     checkRoundTrip(done, savedDone);
+    const sdn = await importRecord(await encodeSdn(source, { packed: true }), storage);
+    eq(sdn.format, "sdn-packed", "辨識壓縮 SDN");
+    checkSdnRoundTrip(source, sdn.session);
+    const readable = await importRecord(await encodeSdn(done), storage);
+    checkSdnRoundTrip(done, readable.session);
     const broken = JSON.parse(serializeSession(source));
     broken.paths[0].steps[0].after[0].cellColors = [];
     let rejected = false;
     try { await importSession(JSON.stringify(broken), storage); } catch { rejected = true; }
     assert(rejected, "拒絕損壞的盤面快照");
+    let rejectedSdn = false;
+    try { await importRecord((await encodeSdn(source)).replace("V117", "V118"), storage); } catch { rejectedSdn = true; }
+    assert(rejectedSdn, "拒絕校驗碼錯誤的 SDN");
     const after = await storage.load();
-    eq(after.sessions.length, 2, "失敗匯入保留資料庫");
-    eq(after.activeId, savedDone.id, "失敗匯入保留進度");
+    eq(after.sessions.length, 4, "失敗匯入保留資料庫");
+    eq(after.activeId, readable.session.id, "失敗匯入保留進度");
   } finally {
     storage.close();
     indexedDB.deleteDatabase(name);
@@ -74,7 +107,10 @@ function click(selector) {
   node.click();
 }
 function key(key, code, modifiers = {}, type = "keydown") {
-  const target = doc().activeElement ?? doc().body;
+  // Chrome can leave focus on a field inside a dialog that was closed programmatically;
+  // real keystrokes would not reach it, so send them to the page instead.
+  const active = doc().activeElement;
+  const target = active && !active.closest("dialog:not([open])") ? active : doc().body;
   target.dispatchEvent(new frame.contentWindow.KeyboardEvent(type, { key, code, ...modifiers, bubbles: true, cancelable: true }));
 }
 const cell = i => `[data-cell="${i}"]`;
@@ -218,11 +254,51 @@ async function exerciseInterface() {
   click(action("unselect"));
   assert(get(cell(2)).getAttribute("aria-pressed") === "false", "獨立取消選取");
 
+  click(cell(0));
+  key("ArrowLeft", "ArrowLeft");
+  eq(get(cell(8)).getAttribute("aria-pressed"), "true", "左方向鍵從 c1 環繞到 c9");
+  key("ArrowRight", "ArrowRight");
+  key("ArrowUp", "ArrowUp");
+  eq(get(cell(72)).getAttribute("aria-pressed"), "true", "上方向鍵從 r1 環繞到 r9");
+  key("ArrowDown", "ArrowDown");
+  eq(get(cell(0)).getAttribute("aria-pressed"), "true", "下方向鍵從 r9 環繞到 r1");
+
+  click('[data-display="notes"]');
+  for (const i of [10, 11]) {
+    click(cell(i));
+    get(digit(9)).dispatchEvent(new frame.contentWindow.MouseEvent("click", { ctrlKey: true, bubbles: true }));
+  }
+  click(action("unselect"));
+  click(digit(9));
+  const after = i => frame.contentWindow.getComputedStyle(get(cell(i)), "::after");
+  assert(get(cell(10)).classList.contains("highlight-mark") && get(cell(11)).classList.contains("highlight-mark"), "相鄰兩格高亮");
+  assert(!after(10).boxShadow.includes("inset") && !after(11).boxShadow.includes("inset"), "預設高亮不畫外框");
+  click(action("settings"));
+  get("#highlight-outline").value = "merged";
+  formSubmit();
+  await until(() => !get("#dialog").open, "儲存高亮外框設定");
+  const outline = i => get(cell(i)).style.getPropertyValue("--hl-outline");
+  assert(outline(10).includes("inset 0 2px") && !outline(10).includes("inset -2px"), "r2c2 不畫靠 r2c3 的邊");
+  assert(outline(11).includes("inset -2px") && !outline(11).includes("inset 2px 0"), "r2c3 不畫靠 r2c2 的邊");
+  assert(after(10).boxShadow.includes("inset"), "合併外框沿外緣顯示");
+  click(action("settings"));
+  get("#highlight-outline").value = "none";
+  formSubmit();
+  await until(() => !get("#dialog").open, "恢復無外框");
+  click(action("clear-highlight"));
+  assert(!pressed(digit(9)) && get(action("clear-highlight")).disabled, "清除高亮按鈕");
+  const wasOpen = get("#live-history").open;
+  key("l", "KeyL");
+  assert(get("#live-history").open !== wasOpen, "L 切換解題過程");
+  key("l", "KeyL");
+  assert(get("#live-history").open === wasOpen, "再按 L 恢復解題過程");
+
   openSession();
   const beforeImport = text("#elapsed");
-  get("#session-input").value = "{}";
+  get("#session-input").value = "@SDN1 H{t=x} @END";
   formSubmit();
-  assert(!get("#dialog-error").hidden || get("#dialog").open, "損壞的 JSON 留在對話框");
+  await until(() => !get("#dialog-error").hidden, "損壞的 SDN 顯示錯誤");
+  assert(get("#dialog").open, "損壞的 SDN 留在對話框");
   await sleep(1150);
   eq(text("#elapsed"), beforeImport, "匯入期間停止有效解題計時");
   assert(hasLabel(2, "填入 3"), "不合法的匯入保留現有盤面");
@@ -230,7 +306,7 @@ async function exerciseInterface() {
   const finished = completedFixture();
   const win = frame.contentWindow;
   const transfer = new win.DataTransfer();
-  transfer.items.add(new win.File([serializeSession(finished)], "finished.json", { type: "application/json" }));
+  transfer.items.add(new win.File([await encodeSdn(finished, { packed: true })], "finished.sdn", { type: "text/plain" }));
   get("#session-file").files = transfer.files;
   formSubmit();
   await until(() => !get("#dialog").open && text("#board-status") === "已完成", "從檔案完整匯入已完成紀錄");
@@ -244,9 +320,10 @@ async function exerciseInterface() {
   let copied;
   Object.defineProperty(win.navigator, "clipboard", { configurable: true, value: { writeText: async value => { copied = value; } } });
   click(action("exports"));
-  click(action("copy-session"));
-  await until(() => copied && !get("#dialog").open, "完整 JSON 文字匯出");
-  const exported = deserializeSession(copied);
+  click(action("copy-sdn"));
+  await until(() => copied && !get("#dialog").open, "解題過程字串匯出");
+  assert(/^@SDN1Z[A-Za-z0-9_-]+@END$/.test(copied), "複製壓縮的解題過程字串");
+  const exported = (await decodeSdn(copied)).session;
   eq(activePath(exported).checkpoints[0].title, "覆盤修訂", "匯出編輯後標題");
   eq(activePath(exported).checkpoints[0].description, "完成後可直接編輯\n不用移動盤面", "匯出多行內文");
   eq(activePath(exported).cursor, 2, "從覆盤第 0 步匯出仍保留完成進度");
@@ -257,11 +334,23 @@ async function exerciseInterface() {
   win.URL.createObjectURL = blob => { file = blob; return createURL.call(win.URL, blob); };
   doc().addEventListener("click", event => { if (event.target.matches("a[download]")) event.preventDefault(); });
   click(action("exports"));
-  click(action("download-session"));
-  assert(file instanceof win.Blob, "下載產生真正的 JSON 檔案");
-  eq(deserializeSession(await file.text()), exported, "下載檔與複製文字一致");
+  click(action("download-sdn"));
+  await until(() => file, "下載解題過程檔");
+  // Each export stamps its own export time, so compare the decoded records.
+  checkSdnRoundTrip(exported, (await decodeSdn(await file.text())).session);
+  copied = undefined;
+  click(action("exports"));
+  click(action("copy-sdn-text"));
+  await until(() => copied, "複製可讀版");
+  assert(copied.startsWith("@SDN1\n") && copied.includes("{覆盤修訂|完成後可直接編輯\\n不用移動盤面}"), "可讀版含大步文字");
+  checkSdnRoundTrip(exported, (await decodeSdn(copied)).session);
 
-  openSession();
+  click(action("import"));
+  get("#puzzle-input").value = await encodeSdn(withBranches(), { packed: true });
+  formSubmit();
+  await until(() => !get("#dialog").open && text("#heading") === "解題盤面", "匯入題目框可貼上解題過程字串");
+  click(action("import"));
+  click(`#dialog ${action("import-session")}`);
   get("#session-input").value = serializeSession(withBranches());
   formSubmit();
   await until(() => !get("#dialog").open && text("#heading") === "解題盤面", "從貼上文字匯入未完成紀錄");
@@ -287,7 +376,7 @@ async function runTests() {
   const lines = [];
   for (const [name, test] of [
     ["空白 IndexedDB 完整往返｜逐路徑、逐盤面與逐步比較", exerciseEmptyDatabase],
-    ["手機寬度互動｜輸入、染色、大步、預覽與檔案／文字匯入匯出", exerciseInterface],
+    ["手機寬度互動｜輸入、染色、高亮、方向鍵、大步、預覽與 SDN 匯入匯出", exerciseInterface],
   ]) {
     try { await test(); lines.push("PASS  " + name); }
     catch (error) { lines.push("FAIL  " + name + "\n" + (error.stack ?? error.message)); }

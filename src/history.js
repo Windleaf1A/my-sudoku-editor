@@ -1,6 +1,6 @@
 import { initialBoard, isSolved, parsePuzzle, transact } from "./board.js";
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 export const DEFAULT_SETTINGS = { display: "notes", autoEliminate: true, tool: "normal" };
 export const newId = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 export const now = () => new Date().toISOString();
@@ -102,14 +102,14 @@ export function commit(session, action, elapsedMs, timestamp = now()) {
   return true;
 }
 
-export function moveCursor(session, dir, elapsedMs) {
+export function moveCursor(session, dir, elapsedMs, timestamp = now()) {
   if (session.completedAt) return false;
   const path = activePath(session);
   const target = path.cursor + dir;
   if (target < 0 || target > path.steps.length) return false;
   path.cursor = target;
   session.elapsedMs = elapsedMs;
-  audit(session, dir < 0 ? "undo" : "redo", elapsedMs, { pathId: path.id, historyIndex: target });
+  audit(session, dir < 0 ? "undo" : "redo", elapsedMs, { pathId: path.id, historyIndex: target }, timestamp);
   return true;
 }
 
@@ -123,7 +123,7 @@ export function changeCheckpoint(session, notes, elapsedMs, timestamp = now(),
   const description = notes?.description.replace(/\r\n?/g, "\n");
   if (existing && notes && existing.title === title && existing.description === description) return false;
   if (notes === null) path.checkpoints.splice(index, 1);
-  else if (existing) Object.assign(existing, { title, description });
+  else if (existing) Object.assign(existing, { title, description, updatedAt: timestamp });
   else {
     const step = path.steps[historyIndex - 1];
     path.checkpoints.push({
@@ -132,6 +132,7 @@ export function changeCheckpoint(session, notes, elapsedMs, timestamp = now(),
       title,
       description,
       createdAt: timestamp,
+      updatedAt: timestamp,
       boardTimestamp: step?.timestamp ?? session.startedAt,
       boardElapsedMs: step?.elapsedMs ?? 0,
     });

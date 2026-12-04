@@ -9,6 +9,6 @@
     "test": "node tests/run.mjs"
   },
   "engines": {
-    "node": ">=15"
+    "node": ">=18"
   }
 }

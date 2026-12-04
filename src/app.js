@@ -1,9 +1,10 @@
 import { DIGITS, COLORS, EXAMPLE, EMPTY_PUZZLE, boardString, candidateText, coordinate, findConflicts,
-  initialBoard, parsePuzzle, row, col } from "./board.js";
+  initialBoard, parsePuzzle } from "./board.js";
 import { activePath, audit, boardAt, changeCheckpoint, commit, createClock, createSession, moveCursor, reviewIndex } from "./history.js";
-import { importSession, openStorage, serializeSession, sessionSummary } from "./storage.js";
-import { $, button, clearSelection, dateString, digitFromKey, effectiveTool, element, initBoard, isCandidateColor, normalDigitIntent, pressed, renderBoard,
-  selectAll, selectCell, selectMark, timeString, viewFor } from "./view.js";
+import { importRecord, openStorage, sessionSummary } from "./storage.js";
+import { detectFormat, encodeSdn } from "./sdn.js";
+import { $, button, clearSelection, dateString, digitFromKey, effectiveTool, element, initBoard, isCandidateColor, moveIndex, normalDigitIntent,
+  OUTLINES, pressed, renderBoard, selectAll, selectCell, selectMark, timeString, viewFor } from "./view.js";
 
 const cells = initBoard();
 const clock = createClock();
@@ -25,6 +26,20 @@ let liveMode = "checkpoints";
 let liveKey;
 let reviewNoteKey;
 let modifiers = {};
+const OUTLINE_KEY = "my-sudoku-editor:highlight-outline";
+let outline = readOutline();
+
+function readOutline() {
+  try {
+    const stored = localStorage.getItem(OUTLINE_KEY);
+    return OUTLINES.includes(stored) ? stored : "none";
+  } catch { return "none"; }
+}
+
+function writeOutline(value) {
+  outline = OUTLINES.includes(value) ? value : "none";
+  try { localStorage.setItem(OUTLINE_KEY, outline); } catch { /* the preference stays for this page only */ }
+}
 
 const actionLabels = {
   place: "填入或替換大數字", "clear-value": "清除大數字", corner: "切換角落標記",
@@ -70,7 +85,7 @@ function feedback(message, error = false) {
 
 function storageError(error) {
   $("storage-error").hidden = false;
-  $("storage-error").textContent = `本機儲存失敗。請先匯出 Session JSON 保存進度。 ${error.message ?? error}`;
+  $("storage-error").textContent = `本機儲存失敗。請先用「複製與匯出」保存解題過程字串。 ${error.message ?? error}`;
 }
 
 function save(makeActive = false, item = session) {
@@ -270,8 +285,9 @@ function liveGroup(path, point, start, end, expanded) {
   if (point?.description) group.append(element("p", point.description, "checkpoint-description"));
   const stepCount = Math.max(0, end - start + 1);
   const created = point ? ` · 標記於 ${dateString(point.createdAt)}` : "";
+  const updated = point && point.updatedAt !== point.createdAt ? ` · 更新於 ${dateString(point.updatedAt)}` : "";
   const boardTime = point ? ` · 盤面時間 ${timeString(point.boardElapsedMs)}` : "";
-  group.append(element("p", `${stepCount} 小步${boardTime}${created}`, "hint"));
+  group.append(element("p", `${stepCount} 小步${boardTime}${created}${updated}`, "hint"));
   if (point) {
     const actions = element("div", undefined, "button-row");
     actions.append(button("預覽大步盤面", { preview: point.historyIndex }),
@@ -344,6 +360,8 @@ function renderTools(currentBoard) {
   $("unselect").disabled = view.selected.size === 0;
   $("digits").hidden = coloring && !candidateColor;
   $("tool-hint").hidden = false;
+  $("clear-highlight").hidden = screen === "editor";
+  $("clear-highlight").disabled = view.highlight === null;
 
   for (const node of displayButtons) pressed(node, node.dataset.display === view.display);
   for (const node of toolButtons) {
@@ -456,7 +474,7 @@ function render() {
   $("timer-toggle").disabled = Boolean(session.completedAt);
   $("export-action").hidden = screen === "editor";
   renderTimer();
-  renderBoard(cells, currentBoard, view, conflicts, currentTool());
+  renderBoard(cells, currentBoard, view, conflicts, currentTool(), outline);
   const complete = screen === "solve" && session.completedAt;
   const status = $("board-status");
   status.dataset.status = conflicts.size ? "conflict" : complete ? "complete" : "progress";
@@ -542,8 +560,11 @@ function openPuzzleImport() {
   openDialog("匯入題目", [
     field("81 字元題目字串", input),
     button("帶入示範題", { action: "example" }),
-    button("匯入 Session JSON", { action: "import-session" }, "soft"),
+    button("匯入解題過程", { action: "import-session" }, "soft"),
+    element("p", "也可以直接貼上以 @SDN1 開頭的解題過程字串，會匯入完整紀錄。", "hint"),
   ], [submitButton("開始解題")], () => {
+    const format = detectFormat(input.value);
+    if (format === "sdn" || format === "sdn-packed" || format === "json") return importText(input.value);
     const puzzle = parsePuzzle(input.value);
     dialog.close();
     newSession(puzzle);
@@ -557,24 +578,19 @@ function openSessionImport() {
   const file = element("input");
   file.id = "session-file";
   file.type = "file";
-  file.accept = ".json,application/json";
+  file.accept = ".sdn,.txt,.json,text/plain,application/json";
   const input = element("textarea");
   input.id = "session-input";
-  input.placeholder = "貼上 Session JSON";
+  input.placeholder = "貼上以 @SDN1 開頭的解題過程字串";
   input.spellcheck = false;
-  openDialog("匯入 Session JSON", [
-    field("選擇 JSON 檔案", file),
-    field("或貼上 JSON 文字", input),
-    element("p", "匯入會建立獨立紀錄。匯入期間暫停有效解題計時。", "hint"),
+  input.setAttribute("autocapitalize", "off");
+  openDialog("匯入解題過程", [
+    field("選擇 .sdn 檔案（也接受舊版 .json）", file),
+    field("或貼上解題過程字串", input),
+    element("p", "匯入會建立獨立紀錄。匯入期間暫停有效解題計時，匯入後按「繼續」才開始計時。", "hint"),
   ], [submitButton("匯入解題紀錄")], async () => {
-    if (!storage) throw new Error("瀏覽器目前無法寫入本機資料庫。");
-    if (!file.files.length && !input.value.trim()) throw new Error("請選擇 JSON 檔案或貼上 JSON 文字。");
-    const json = file.files.length ? await file.files[0].text() : input.value;
-    const item = await importSession(json, storage);
-    suspendedForImport = false;
-    dialog.close();
-    enterSession(item);
-    feedback("已匯入完整解題紀錄。");
+    if (!file.files.length && !input.value.trim()) throw new Error("請選擇檔案或貼上解題過程字串。");
+    await importText(file.files.length ? await file.files[0].text() : input.value);
   }, () => {
     if (suspendedForImport && !document.hidden) {
       if (session.timerRunning) clock.start();
@@ -584,32 +600,56 @@ function openSessionImport() {
   });
 }
 
+async function importText(text) {
+  if (!storage) throw new Error("瀏覽器目前無法寫入本機資料庫。");
+  const { session: item, format, warnings } = await importRecord(text, storage);
+  suspendedForImport = false;
+  dialog.close();
+  enterSession(item);
+  const source = format === "json" ? "舊版 Session JSON" : "解題過程字串";
+  feedback(`已從${source}匯入完整解題紀錄。${warnings.join("；")}`);
+}
+
 function openExports() {
   openDialog("複製與匯出", [
+    element("p", "解題過程字串包含完整步驟、時間、大步與封存分支，可在另一個瀏覽器匯入並覆盤。", "hint"),
+    button("複製解題過程字串", { action: "copy-sdn" }, "primary"),
+    button("下載 .sdn 檔", { action: "download-sdn" }),
+    button("複製可讀版", { action: "copy-sdn-text" }),
+    element("p", "以下格式只包含目前盤面，無法還原解題歷史。", "hint"),
     button("複製原始題目字串", { action: "copy-puzzle" }),
     button("複製此盤面的大數字字串", { action: "copy-board" }),
     button("複製此盤面的候選文字", { action: "copy-candidates" }),
-    element("p", "Session JSON 包含完整步驟、時間、大步與封存分支。", "hint"),
-    button("下載 Session JSON", { action: "download-session" }, "primary"),
-    button("複製 Session JSON", { action: "copy-session" }),
   ]);
 }
 
-function exportJSON() {
-  return serializeSession({ ...session, elapsedMs: elapsed() });
+function exportSdn(packed) {
+  return encodeSdn(session, { packed, elapsedMs: elapsed() });
 }
 
-function downloadSession() {
-  const url = URL.createObjectURL(new Blob([exportJSON()], { type: "application/json" }));
+const pad = n => String(n).padStart(2, "0");
+function exportFileName(date = new Date()) {
+  const day = `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}`;
+  return `sudoku-${day}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}.sdn`;
+}
+
+async function downloadSdn() {
+  const text = await exportSdn(true);
+  const url = URL.createObjectURL(new Blob([text + "\n"], { type: "text/plain;charset=utf-8" }));
   const link = element("a");
   link.href = url;
-  link.download = `sudoku-session-${session.startedAt.slice(0, 10)}-${session.id.slice(0, 8)}.json`;
+  link.download = exportFileName();
   document.body.append(link);
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
   dialog.close();
-  feedback("已下載 Session JSON。");
+  feedback("已下載解題過程檔。");
+}
+
+// Runs an async export and reports failures instead of leaving the dialog silent.
+function exporting(task) {
+  return () => task().catch(error => { dialog.close(); feedback(`匯出失敗：${error.message}`, true); });
 }
 
 function openLibrary() {
@@ -633,7 +673,7 @@ function openLibrary() {
     list.append(entry);
   }
   if (!list.childElementCount) list.append(element("p", "目前沒有解題紀錄。", "hint"));
-  openDialog("題目歷史", [list, button("匯入 Session JSON", { action: "import-session" })]);
+  openDialog("題目歷史", [list, button("匯入解題過程", { action: "import-session" })]);
 }
 
 function pickLibraryItem(id, action) {
@@ -689,13 +729,21 @@ function openSettings() {
   toggle.id = "auto-eliminate";
   const label = element("label");
   label.append(toggle, document.createTextNode(" 填數時自動消去同儕的相同候選與角落標記"));
+  const outlineSelect = element("select");
+  outlineSelect.id = "highlight-outline";
+  for (const [value, text] of [["none", "無（只用底色）"], ["merged", "合併外框"]]) {
+    const option = element("option", text);
+    option.value = value;
+    outlineSelect.append(option);
+  }
+  outlineSelect.value = outline;
   const shortcuts = element("dl", undefined, "shortcut-list");
   const rows = [
-    ["1–9", "使用目前工具"], ["方向鍵", "移動格子或切換覆盤小步"],
+    ["1–9", "使用目前工具"], ["方向鍵", "移動格子（在邊界環繞）或切換覆盤小步"],
     ["N / K / C / G", "大數字、角落、中央候選、染色"],
     ["Shift + 數字", "暫用角落。九宮格模式停用角落"],
     ["Ctrl / Cmd + 數字", "暫用中央候選。瀏覽器可能保留此快捷鍵，可改按數字面板"],
-    ["V / A / M", "切換顯示、補候選、標記大步"], ["Ctrl / Cmd + A", "全選棋盤"],
+    ["V / A / M", "切換顯示、補候選、標記大步"], ["L", "展開或收合解題過程"], ["Ctrl / Cmd + A", "全選棋盤"],
     ["Ctrl / Cmd + Z", "復原"], ["Ctrl / Cmd + Shift + Z", "重做"],
     ["Delete / Backspace", "清除目前工具的項目"], ["Escape", "清除高亮或選取"],
     ["Shift + ← / →", "上一大步或下一大步"], ["Home / End", "覆盤初始或最後一步"],
@@ -707,10 +755,12 @@ function openSettings() {
   }
   openDialog("設定與快捷鍵", [
     label,
+    field("單數字高亮外框", outlineSelect),
     element("p", "有效時間會在切換背景、匯入紀錄、編輯題目或進入覆盤時暫停。", "hint"),
     shortcuts,
   ], [submitButton("儲存設定")], () => {
     session.settings.autoEliminate = toggle.checked;
+    writeOutline(outlineSelect.value);
     save();
     dialog.close();
     render();
@@ -757,8 +807,10 @@ const actions = {
   "copy-puzzle": () => copy(session.puzzle, "原始題目"),
   "copy-board": () => copy(boardString(board()), "盤面大數字"),
   "copy-candidates": () => copy(candidateText(board()), "候選盤面"),
-  "copy-session": () => copy(exportJSON(), " Session JSON"),
-  "download-session": downloadSession,
+  "copy-sdn": exporting(async () => copy(await exportSdn(true), "解題過程字串")),
+  "copy-sdn-text": exporting(async () => copy(await exportSdn(false), "可讀版解題過程")),
+  "download-sdn": exporting(downloadSdn),
+  "clear-highlight": () => { view.highlight = null; },
   restart: () => newSession(session.puzzle),
   review: () => enterReview(),
   "leave-review": leaveReview,
@@ -870,10 +922,8 @@ function handleShortcut(event) {
       review.index = reviewIndex(displayedPath(), review.index,
         event.shiftKey && key.startsWith("Arrow") ? direction + "-point" : direction);
     } else if (key.startsWith("Arrow")) {
-      const i = view.anchor ?? 0;
-      const r = Math.max(0, Math.min(8, row(i) + (key === "ArrowUp" ? -1 : key === "ArrowDown" ? 1 : 0)));
-      const c = Math.max(0, Math.min(8, col(i) + (key === "ArrowLeft" ? -1 : key === "ArrowRight" ? 1 : 0)));
-      const target = view.anchor === null ? 0 : r * 9 + c;
+      const from = view.focus ?? view.anchor;
+      const target = from === null ? 0 : moveIndex(from, key);
       selectCell(view, target, canEdit() && event.shiftKey);
       cells[target].focus();
       if (screen !== "editor") highlightCell(target);
@@ -881,6 +931,7 @@ function handleShortcut(event) {
   } else if (lower === "v" && screen !== "editor") changeDisplay(view.display === "notes" ? "grid" : "notes");
   else if (lower === "a" && canEdit()) apply({ kind: "auto-fill", all: false });
   else if (lower === "m" && canEdit()) openCheckpoint();
+  else if (lower === "l" && screen === "solve") $("live-history").open = !$("live-history").open;
   else {
     const tool = { n: "normal", k: "corner", c: "center", g: "color" }[lower];
     if (!tool || screen === "editor") return false;

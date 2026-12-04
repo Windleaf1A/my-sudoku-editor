@@ -1,6 +1,7 @@
 import { COLOR_IDS, DIGITS, fieldEqual, initialBoard, isSolved, parsePuzzle } from "./board.js";
 import { activePath, boardAt, newId, SCHEMA_VERSION } from "./history.js";
 import { TOOLS } from "./view.js";
+import { decodeSdn, detectFormat } from "./sdn.js";
 
 const SOURCES = ["manual", "auto-elimination", "auto-fill"];
 const ACTIONS = ["place", "clear-value", "corner", "clear-corner", "candidate", "clear-candidate",
@@ -67,7 +68,12 @@ function migrateSession(data) {
     }
     data.settings.tool ??= "normal";
   }
-  if (data.schemaVersion !== 1) return data;
+  if (data.schemaVersion === 1) migrateLabels(data);
+  if (data.schemaVersion === 2) migrateCheckpointUpdates(data);
+  return data;
+}
+
+function migrateLabels(data) {
   if (Array.isArray(data.paths)) {
     for (const path of data.paths) {
       if (!Array.isArray(path?.checkpoints)) continue;
@@ -87,8 +93,29 @@ function migrateSession(data) {
       delete event.label;
     }
   }
+  data.schemaVersion = 2;
+}
+
+// Schema 3 adds checkpoint.updatedAt. Older records take the time of the last
+// matching checkpoint edit in the audit log, or the creation time.
+function migrateCheckpointUpdates(data) {
+  const edits = new Map();
+  if (Array.isArray(data.auditLog)) {
+    for (const event of data.auditLog) {
+      if (isRecord(event) && event.type === "checkpoint-edit") edits.set(`${event.pathId}:${event.historyIndex}`, event.timestamp);
+    }
+  }
+  if (Array.isArray(data.paths)) {
+    for (const path of data.paths) {
+      if (!Array.isArray(path?.checkpoints)) continue;
+      for (const point of path.checkpoints) {
+        if (!isRecord(point) || "updatedAt" in point) continue;
+        const edited = edits.get(`${path.id}:${point.historyIndex}`);
+        point.updatedAt = edited && Date.parse(edited) >= Date.parse(point.createdAt) ? edited : point.createdAt;
+      }
+    }
+  }
   data.schemaVersion = SCHEMA_VERSION;
-  return data;
 }
 
 export function deserializeSession(json) {
@@ -140,7 +167,7 @@ export function deserializeSession(json) {
       requireData(isRecord(point) && isId(point.id) && !pointIds.has(point.id) && isCount(point.historyIndex) &&
         point.historyIndex <= path.steps.length && !pointIndices.has(point.historyIndex) &&
         typeof point.title === "string" && !/[\r\n]/.test(point.title) &&
-        typeof point.description === "string" && isTime(point.createdAt), "大步資訊無效");
+        typeof point.description === "string" && isTime(point.createdAt) && isTime(point.updatedAt), "大步資訊無效");
       const step = path.steps[point.historyIndex - 1];
       requireData(point.boardTimestamp === (step?.timestamp ?? data.startedAt) &&
         point.boardElapsedMs === (step?.elapsedMs ?? 0), "大步時間與盤面不符");
@@ -207,6 +234,21 @@ export async function importSession(json, storage) {
   session.id = newId();
   await storage.save(session, true);
   return session;
+}
+
+// Imports a solve record from SDN text (packed or readable) or legacy Session JSON.
+// Nothing is written unless the whole record validates.
+export async function importRecord(text, storage) {
+  const format = detectFormat(text);
+  if (format === "sdn" || format === "sdn-packed") {
+    const { session, warnings } = await decodeSdn(text);
+    session.id = newId();
+    await storage.save(session, true);
+    return { session, format, warnings };
+  }
+  if (format === "json") return { session: await importSession(text, storage), format, warnings: [] };
+  throw new Error(format === "puzzle" ? "這是 81 字元題目。請用「匯入題目」開始新題。"
+    : "無法辨識格式。請貼上以 @SDN1 開頭的解題過程字串，或舊版 Session JSON。");
 }
 
 function requestResult(request) {

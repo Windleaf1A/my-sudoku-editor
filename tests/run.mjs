@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { boardString, candidateText, EMPTY_PUZZLE, EXAMPLE, findConflicts, getPeers, initialBoard, isSolved,
   legalCandidates, parsePuzzle, transact } from "../src/board.js";
-import { activePath, boardAt, changeCheckpoint, commit, createClock, createSession, moveCursor, reviewIndex } from "../src/history.js";
-import { deserializeSession, importSession, serializeSession } from "../src/storage.js";
-import { digitFromKey, effectiveTool, fillColors, normalDigitIntent, selectAll, viewFor } from "../src/view.js";
-import { completedFixture, SOLVED, START, withBranches } from "./fixtures.js";
+import { activePath, audit, boardAt, changeCheckpoint, commit, createClock, createSession, moveCursor, reviewIndex,
+  SCHEMA_VERSION } from "../src/history.js";
+import { deserializeSession, importRecord, importSession, serializeSession } from "../src/storage.js";
+import { canonicalize, crc32, decodeSdn, detectFormat, encodeSdn, encodeSdnText, SDN_LIMITS } from "../src/sdn.js";
+import { digitFromKey, effectiveTool, fillColors, highlightEdges, highlightGroups, moveIndex, normalDigitIntent, selectAll,
+  selectCell, viewFor } from "../src/view.js";
+import { completedFixture, longSolve, SOLVED, START, withBranches } from "./fixtures.js";
 
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
@@ -248,7 +251,7 @@ test("schema version 1 checkpoint labels migrate without losing text or board ti
     delete event.description;
   }
   const restored = deserializeSession(JSON.stringify(old));
-  assert.equal(restored.schemaVersion, 2);
+  assert.equal(restored.schemaVersion, SCHEMA_VERSION);
   assert.equal(restored.paths[0].checkpoints[0].description, "第一行\n第二行");
   assert.equal(restored.paths[0].checkpoints[0].boardTimestamp, session.paths[0].checkpoints[0].boardTimestamp);
 });
@@ -289,6 +292,267 @@ test("plain text candidate export aligns all nine rows and palace boundaries", (
   assert.equal(lines.length, 11);
   assert.equal(new Set(lines.map(line => line.length)).size, 1);
   assert.equal(lines[3].split("+").length, 3);
+});
+
+// ---------------------------------------------------------------------------
+// Arrow keys, highlight outline, checkpoint updatedAt
+
+test("arrow keys wrap within the same row and column", () => {
+  const at = (r, c) => (r - 1) * 9 + c - 1;
+  assert.equal(moveIndex(at(1, 5), "ArrowUp"), at(9, 5));
+  assert.equal(moveIndex(at(9, 5), "ArrowDown"), at(1, 5));
+  assert.equal(moveIndex(at(4, 1), "ArrowLeft"), at(4, 9));
+  assert.equal(moveIndex(at(4, 9), "ArrowRight"), at(4, 1));
+  assert.equal(moveIndex(at(5, 5), "ArrowUp"), at(4, 5));
+  assert.equal(moveIndex(at(5, 5), "ArrowRight"), at(5, 6));
+  const view = viewFor();
+  selectCell(view, at(1, 5));
+  selectCell(view, moveIndex(view.focus, "ArrowUp"), true);
+  assert.equal(view.focus, at(9, 5));
+  assert.equal(view.selected.size, 9, "Shift+Up from row 1 extends across the wrap to the whole column");
+});
+
+test("highlight groups use fills; merged outline skips edges between neighbours", () => {
+  const session = createSession(EMPTY_PUZZLE);
+  commit(session, { kind: "candidate", cells: [10, 11], digit: 7 }, 10);
+  commit(session, { kind: "place", cells: [12], digit: 3 }, 20);
+  const board = boardAt(session);
+  const view = viewFor("notes");
+  view.highlight = 7;
+  const groups = highlightGroups(board, view);
+  assert.deepEqual([groups[10], groups[11], groups[12]], ["mark", "mark", null]);
+  const edges = highlightEdges(groups);
+  assert.deepEqual(edges[10], ["top", "bottom", "left"], "r2c2 has no edge towards r2c3");
+  assert.deepEqual(edges[11], ["top", "right", "bottom"], "r2c3 has no edge towards r2c2");
+  assert.deepEqual(edges[0], []);
+  view.display = "grid";
+  assert.ok(highlightGroups(board, view).every(group => group === null), "grid mode highlights candidate slots only");
+  view.highlight = 3;
+  assert.equal(highlightGroups(board, view)[12], "value");
+  const corner = Array(81).fill(null);
+  corner[0] = "value";
+  assert.deepEqual(highlightEdges(corner)[0], ["top", "right", "bottom", "left"], "board border counts as an outer edge");
+});
+
+test("checkpoint updatedAt follows edits; cancelled and identical edits keep it", () => {
+  const session = createSession(EMPTY_PUZZLE, undefined, START);
+  commit(session, cellColor([0], "red"), 100, "2026-12-04T00:00:00.100Z");
+  changeCheckpoint(session, cp("XY-chain", "第一行"), 200, "2026-12-04T00:00:00.200Z");
+  const [point] = activePath(session).checkpoints;
+  assert.equal(point.updatedAt, point.createdAt);
+  assert.equal(changeCheckpoint(session, cp("XY-chain", "第一行"), 300, "2026-12-04T00:00:00.300Z"), false);
+  assert.equal(point.updatedAt, "2026-12-04T00:00:00.200Z");
+  changeCheckpoint(session, cp("XY-chain", "改寫\n第二行"), 400, "2026-12-04T00:00:00.400Z");
+  assert.equal(point.createdAt, "2026-12-04T00:00:00.200Z");
+  assert.equal(point.updatedAt, "2026-12-04T00:00:00.400Z");
+  assert.equal(activePath(session).cursor, 1);
+
+  const old = JSON.parse(serializeSession(session));
+  old.schemaVersion = 2;
+  for (const path of old.paths) for (const item of path.checkpoints) delete item.updatedAt;
+  const migrated = deserializeSession(JSON.stringify(old));
+  assert.equal(activePath(migrated).checkpoints[0].updatedAt, "2026-12-04T00:00:00.400Z", "v2 takes the last edit time");
+  const untouched = JSON.parse(serializeSession(completedFixture()));
+  untouched.schemaVersion = 2;
+  untouched.auditLog = untouched.auditLog.filter(event => event.type !== "checkpoint-edit");
+  for (const path of untouched.paths) for (const item of path.checkpoints) delete item.updatedAt;
+  const point2 = activePath(deserializeSession(JSON.stringify(untouched))).checkpoints[0];
+  assert.equal(point2.updatedAt, point2.createdAt, "v2 without edits uses createdAt");
+});
+
+// ---------------------------------------------------------------------------
+// SDN
+
+const near = (a, b, tolerance, message) => assert.ok(Math.abs(a - b) <= tolerance, `${message}: ${a} vs ${b}`);
+const nearTime = (a, b, message) => near(Date.parse(a), Date.parse(b), 50, message);
+
+// Compares every path, every board, step times, checkpoints, cursors and the audit trail.
+function assertSameSolve(restored, source) {
+  assert.equal(restored.puzzle, source.puzzle);
+  assert.equal(restored.startedAt, source.startedAt);
+  assert.equal(restored.paths.length, source.paths.length, "branch count");
+  assert.equal(source.paths.findIndex(path => path.id === source.activePathId),
+    restored.paths.findIndex(path => path.id === restored.activePathId), "active path");
+  assert.deepEqual(restored.settings, source.settings);
+  for (const [p, path] of source.paths.entries()) {
+    const target = restored.paths[p];
+    assert.equal(target.cursor, path.cursor, `cursor of path ${p}`);
+    assert.equal(target.forkIndex, path.forkIndex, `fork index of path ${p}`);
+    assert.equal(target.parentPathId === null, path.parentPathId === null);
+    assert.equal(target.steps.length, path.steps.length, `steps of path ${p}`);
+    for (let i = 0; i <= path.steps.length; i++) {
+      assert.deepEqual(boardAt(restored, target, i), boardAt(source, path, i), `path ${p} board ${i}`);
+    }
+    for (const [i, step] of path.steps.entries()) {
+      assert.equal(target.steps[i].action, step.action, `path ${p} step ${i + 1} action`);
+      assert.deepEqual(target.steps[i].changes, step.changes, `path ${p} step ${i + 1} changes`);
+      near(target.steps[i].elapsedMs, step.elapsedMs, 50, `path ${p} step ${i + 1} elapsed`);
+      nearTime(target.steps[i].timestamp, step.timestamp, `path ${p} step ${i + 1} timestamp`);
+    }
+    assert.deepEqual(target.checkpoints.map(point => [point.historyIndex, point.title, point.description]),
+      path.checkpoints.map(point => [point.historyIndex, point.title, point.description]), `checkpoints of path ${p}`);
+    for (const [k, point] of path.checkpoints.entries()) {
+      nearTime(target.checkpoints[k].createdAt, point.createdAt, "checkpoint createdAt");
+      nearTime(target.checkpoints[k].updatedAt, point.updatedAt, "checkpoint updatedAt");
+    }
+  }
+  assert.equal(Boolean(restored.completedAt), Boolean(source.completedAt));
+  if (source.completedAt) {
+    nearTime(restored.completedAt, source.completedAt, "completedAt");
+    near(restored.completedElapsedMs, source.completedElapsedMs, 50, "completedElapsedMs");
+  }
+  near(restored.elapsedMs, source.elapsedMs, 50, "total elapsed");
+  assert.deepEqual(restored.auditLog.map(event => [event.type, event.reason ?? null, event.historyIndex ?? null]),
+    source.auditLog.map(event => [event.type, event.reason ?? null, event.historyIndex ?? null]), "audit trail");
+  for (const [k, event] of source.auditLog.entries()) {
+    near(restored.auditLog[k].elapsedMs, event.elapsedMs, 50, `audit ${k} elapsed`);
+    nearTime(restored.auditLog[k].timestamp, event.timestamp, `audit ${k} timestamp`);
+  }
+  assert.equal(restored.timerRunning, false, "imports stay paused");
+  // The decoded record must also satisfy the legacy JSON validator.
+  deserializeSession(serializeSession(restored));
+}
+
+// Rebuilds an SDN record after editing its canonical body, with a valid checksum.
+function resign(text, edit) {
+  const body = canonicalize(text.trim().slice("@SDN1".length, -"@END".length)).replace(/#[0-9a-f]{8}$/, "");
+  const changed = edit(body);
+  return `@SDN1${changed}#${crc32(changed)}@END`;
+}
+
+function allKindsFixture() {
+  const session = createSession(EXAMPLE, { display: "grid", autoEliminate: true, tool: "center" }, START);
+  let ms = 0;
+  const at = () => new Date(Date.parse(START) + ms).toISOString();
+  const act = action => { ms += 1300; assert.ok(commit(session, action, ms, at()), JSON.stringify(action)); };
+  act({ kind: "corner", cells: [2, 3], digit: 4 });
+  act({ kind: "corner", cells: [2, 3], digit: 4 });
+  act({ kind: "corner", cells: [2], digit: 9 });
+  act({ kind: "clear-corner", cells: [2, 3] });
+  act({ kind: "candidate", cells: [2], digit: 1 });
+  act({ kind: "auto-fill" });
+  act({ kind: "candidate", cells: [2, 20], digit: 2 });
+  act(cellColor([0, 2, 40], "purple"));
+  act(cellColor([0, 2, 40], "purple"));
+  act(cellColor([2], "orange"));
+  act(markColor(2, 1, "blue"));
+  act({ kind: "color", target: "candidate", candidates: [{ i: 2, digit: 1 }, { i: 2, digit: 4 }, { i: 3, digit: 2 }], cells: [], color: "green" });
+  act({ kind: "clear-color", target: "candidate", candidates: [{ i: 2, digit: 1 }, { i: 3, digit: 2 }], cells: [] });
+  act({ kind: "clear-color", target: "cell", cells: [2] });
+  session.settings.autoEliminate = false;
+  act({ kind: "place", cells: [2], digit: 4 });
+  act({ kind: "clear-value", cells: [2] });
+  session.settings.autoEliminate = true;
+  act({ kind: "place", cells: [2], digit: 4 });
+  act({ kind: "clear-candidate", cells: [3] });
+  act({ kind: "auto-fill", all: true });
+  ms += 500;
+  audit(session, "timer-pause", ms, { reason: "manual" }, at());
+  const pauseEnd = new Date(Date.parse(START) + ms + 95000).toISOString();
+  audit(session, "timer-resume", ms, { reason: "manual" }, pauseEnd);
+  audit(session, "timer-pause", ms, { reason: "custom|reason{x}" }, pauseEnd);
+  audit(session, "timer-resume", ms, { reason: "return" }, pauseEnd);
+  ms += 95000;
+  changeCheckpoint(session, cp("Medusa", "多行\n內文 | 有 {括號} 與 \\ 反斜線"), ms, at());
+  act(cellColor([0], "red"));
+  act({ kind: "clear-all-colors" });
+  moveCursor(session, -1, ms += 400, at());
+  moveCursor(session, -1, ms += 400, at());
+  act({ kind: "candidate", cells: [5], digit: 6 });
+  changeCheckpoint(session, cp("舊路徑的大步", ""), ms += 300, at(), 19, session.paths[0].id);
+  changeCheckpoint(session, cp("改寫", "x"), ms += 300, at(), 19, session.paths[0].id);
+  changeCheckpoint(session, null, ms += 300, at(), 19, session.paths[0].id);
+  changeCheckpoint(session, cp("新的", ""), ms += 300, at());
+  session.elapsedMs = ms + 2000;
+  session.settings.autoEliminate = false;
+  return session;
+}
+
+test("SDN round-trips every board, branch, time, checkpoint and audit event (readable and packed)", async () => {
+  for (const source of [withBranches(), completedFixture(), allKindsFixture(), longSolve(7)]) {
+    const text = encodeSdnText(source);
+    assert.ok(text.startsWith("@SDN1\n") && text.endsWith("\n@END"));
+    const packed = await encodeSdn(source, { packed: true });
+    assert.match(packed, /^@SDN1Z[A-Za-z0-9_-]+@END$/);
+    for (const record of [text, packed]) {
+      const { session, warnings } = await decodeSdn(record);
+      assert.deepEqual(warnings, []);
+      assertSameSolve(session, source);
+    }
+  }
+});
+
+test("SDN covers every operation kind with the documented tokens", () => {
+  const text = encodeSdnText(allKindsFixture());
+  for (const token of ["K+41314", "K-41314", "K013", "C+113", "F", "FA", "Q+p111355", "Q-p111355", "Q+o13", "W+b131",
+    "W+g131142", "W0131142", "Q013", "V134", "V130", "S{ae=1} V134", "C014", "Zm", "Ym", "Z{custom\\|reason\\{x\\}}", "Yt",
+    "QX", "U", "C-616", "M@0.19{舊路徑的大步|}", "N@0.19", "M{新的|}", "S{ae=0}"]) {
+    assert.ok(text.includes(token), `missing ${token}\n${text}`);
+  }
+  // No placement happened before the setting changed, so the header records the first observable value.
+  assert.match(text, /^H\{t=20261204T000000Z;ae=0;rv=1;dm=g;tl=center;x=\d{8}T\d{6}(\.\d{3})?Z\}$/m);
+});
+
+test("SDN decoding ignores whitespace and line wrapping outside braces", async () => {
+  const source = withBranches();
+  const text = encodeSdnText(source);
+  const lines = text.split("\n");
+  const inner = lines.slice(1, -1).join("\n").replace(/([A-Z_~=#])(?![^{]*\})/g, "\n  $1 ").replace(/P(\d{40})/, "P$1\n\t");
+  const spaced = `${lines[0]}\n${inner}\n${lines.at(-1)}`;
+  assertSameSolve((await decodeSdn(spaced)).session, source);
+  const packed = await encodeSdn(source, { packed: true });
+  const wrapped = "  " + packed.replace(/(.{60})/g, "$1\n") + "\n";
+  assertSameSolve((await decodeSdn(wrapped)).session, source);
+});
+
+test("SDN rejects corrupt or invalid records atomically", async () => {
+  const storage = { save: () => { throw new Error("unexpected write"); } };
+  const text = encodeSdnText(allKindsFixture());
+  const cases = [
+    [text.replace("K+41314", "K+51314"), /校驗碼不符/],
+    [text.replace("@END", ""), /結尾標記/],
+    [resign(text, body => body.replace("QX", "QXJ")), /未知的操作代碼 J/],
+    [resign(text, body => body.replace("QX", "QXQX")), /沒有改變盤面/],
+    [resign(text, body => body.replace("K+41314", "K+4131415")), /目標與實際變更不符/],
+    [resign(text, body => body.replace("K-41314", "K-41314K-41314")), /目標與實際變更不符/],
+    [resign(text, body => body.replace("V134", "V115")), /沒有改變盤面/],
+    [resign(text, body => body.replace(/(?<=\})=[0-9a-f]{8}/, "=00000000")), /盤面雜湊不符/],
+    [resign(text, body => body.replace("rv=1", "rv=2")), /規則版本/],
+    [resign(text, body => body.replace("QX", "Q+b11Q+g11Q+y11Q+o11QX")), /四種/],
+    [resign(text, body => body.replace("QX", "(QX)")), /不支援合併操作/],
+    [resign(text, body => body.replace(/=[0-9a-f]{8}$/, "") + "R"), /無法執行/],
+    ["@SDN1Z" + "A".repeat(50) + "@END", /壓縮資料損壞|SDN/],
+    ["@SDN1" + "_1".repeat(SDN_LIMITS.bodyChars) + "@END", /上限|過大/],
+    ["530070000", /81 字元題目/],
+  ];
+  for (const [record, pattern] of cases) await assert.rejects(importRecord(record, storage), pattern);
+  let saved;
+  const { session, format } = await importRecord(text, { save: async item => { saved = item; } });
+  assert.equal(format, "sdn");
+  assert.equal(session, saved);
+});
+
+test("SDN keeps a realistic long solve small", async () => {
+  const source = longSolve(7);
+  const transactions = source.auditLog.filter(event => event.type === "transaction").length;
+  assert.ok(transactions >= 300 && source.paths.length >= 3, `fixture has ${transactions} transactions`);
+  assert.ok(source.paths.reduce((count, path) => count + path.checkpoints.length, 0) >= 3);
+  const packed = await encodeSdn(source, { packed: true });
+  assert.ok(packed.length <= 64 + 12 * transactions, `${packed.length} chars for ${transactions} transactions`);
+  // The legacy export is at least the size of the snapshot-free session JSON.
+  assert.ok(packed.length * 100 < JSON.stringify(source).length, "SDN is under 1/100 of the legacy JSON");
+});
+
+test("legacy Session JSON imports and re-exports as equivalent SDN", async () => {
+  const source = withBranches();
+  const legacy = await importRecord(serializeSession(source), { save: async () => {} });
+  assert.equal(legacy.format, "json");
+  const again = await decodeSdn(await encodeSdn(legacy.session, { packed: true }));
+  assertSameSolve(again.session, source);
+  assert.equal(detectFormat("  @SDN1Zabc@END"), "sdn-packed");
+  assert.equal(detectFormat("@SDN1\nH{}"), "sdn");
+  assert.equal(detectFormat("{\"a\":1}"), "json");
+  assert.equal(detectFormat(EXAMPLE), "puzzle");
 });
 
 let failed = 0;
