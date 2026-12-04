@@ -1,0 +1,300 @@
+import { EMPTY_PUZZLE, EXAMPLE, fieldEqual, findConflicts } from "../src/board.js";
+import { activePath, boardAt, reviewIndex } from "../src/history.js";
+import { deserializeSession, importSession, openStorage, serializeSession } from "../src/storage.js";
+import { completedFixture, withBranches } from "./fixtures.js";
+
+const frame = document.querySelector("#app");
+const result = document.querySelector("#result");
+const run = document.querySelector("#run");
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function assert(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+async function until(predicate, message, timeout = 5000) {
+  const end = performance.now() + timeout;
+  while (!predicate() && performance.now() < end) await sleep(25);
+  assert(predicate(), message);
+}
+
+function eq(actual, expected, message) {
+  assert(fieldEqual(actual, expected), `${message}: ${JSON.stringify(actual)} ≠ ${JSON.stringify(expected)}`);
+}
+
+function checkRoundTrip(source, restored) {
+  eq({ ...restored, id: source.id }, source, "完整時間、操作日誌、進度、設定與大步");
+  for (const [p, path] of source.paths.entries()) {
+    const target = restored.paths[p];
+    for (let i = 0; i <= path.steps.length; i++) {
+      eq(boardAt(restored, target, i), boardAt(source, path, i), `路徑 ${p} 的盤面 ${i}`);
+      for (const direction of ["first", "prev-point", "prev", "next", "next-point", "last"]) {
+        eq(reviewIndex(target, i, direction), reviewIndex(path, i, direction), `路徑 ${p} 的導航 ${direction}`);
+      }
+    }
+  }
+}
+
+async function exerciseEmptyDatabase() {
+  const name = "sudoku-round-trip-" + crypto.randomUUID();
+  let storage = await openStorage(indexedDB, name);
+  try {
+    eq((await storage.load()).sessions, [], "起始資料庫為空");
+    const source = withBranches();
+    const restored = await importSession(serializeSession(source), storage);
+    assert(source.id !== restored.id, "匯入須有獨立 ID");
+    storage.close();
+    storage = await openStorage(indexedDB, name);
+    const load = await storage.load();
+    eq(load.activeId, restored.id, "本機資料庫恢復匯入的進度");
+    checkRoundTrip(source, load.sessions[0]);
+    assert(findConflicts(boardAt(load.sessions[0], source.paths[0], 10)).size > 0, "保留歷史中的衝突");
+    const done = completedFixture();
+    const savedDone = await importSession(serializeSession(done), storage);
+    checkRoundTrip(done, savedDone);
+    const broken = JSON.parse(serializeSession(source));
+    broken.paths[0].steps[0].after[0].cellColors = [];
+    let rejected = false;
+    try { await importSession(JSON.stringify(broken), storage); } catch { rejected = true; }
+    assert(rejected, "拒絕損壞的盤面快照");
+    const after = await storage.load();
+    eq(after.sessions.length, 2, "失敗匯入保留資料庫");
+    eq(after.activeId, savedDone.id, "失敗匯入保留進度");
+  } finally {
+    storage.close();
+    indexedDB.deleteDatabase(name);
+  }
+}
+
+const doc = () => frame.contentDocument;
+const get = selector => doc().querySelector(selector);
+function click(selector) {
+  const node = get(selector);
+  assert(node && !node.disabled && node.getClientRects().length > 0, "控制項可用 " + selector);
+  node.click();
+}
+function key(key, code, modifiers = {}, type = "keydown") {
+  const target = doc().activeElement ?? doc().body;
+  target.dispatchEvent(new frame.contentWindow.KeyboardEvent(type, { key, code, ...modifiers, bubbles: true, cancelable: true }));
+}
+const cell = i => `[data-cell="${i}"]`;
+const digit = n => `[data-digit="${n}"]`;
+const action = id => `[data-action="${id}"]`;
+const tool = name => `[data-tool="${name}"]`;
+const pressed = selector => get(selector).getAttribute("aria-pressed") === "true";
+const text = selector => get(selector).textContent.trim();
+const pressDigit = digit => key(String(digit), "Digit" + digit);
+const stepCount = () => text("#step-count");
+const formSubmit = () => get("#dialog-form").requestSubmit(get("#dialog-form [type=submit]"));
+const hasLabel = (i, label) => get(cell(i)).getAttribute("aria-label").includes(label);
+
+async function loadFrame() {
+  const loaded = new Promise(resolve => frame.addEventListener("load", resolve, { once: true }));
+  frame.src = "../index.html";
+  await loaded;
+  await until(() => get("#step-count")?.textContent.includes("小步"), "遊戲載入");
+}
+
+async function openPuzzle(value) {
+  click(action("import"));
+  get("#puzzle-input").value = value;
+  formSubmit();
+  await until(() => !get("#dialog").open, "匯入題目");
+}
+
+function openSession() {
+  click(action("import"));
+  click(`#dialog ${action("import-session")}`);
+}
+
+async function editCheckpoint(title, description) {
+  get("#checkpoint-title").value = title;
+  get("#checkpoint-description").value = description;
+  formSubmit();
+  await Promise.resolve();
+}
+
+async function exerciseInterface() {
+  await loadFrame();
+  assert(doc().documentElement.scrollWidth <= frame.clientWidth + 1, "390px 不出現橫向捲動");
+  click(action("import"));
+  get("#puzzle-input").value = EXAMPLE.slice(1);
+  key("a", "KeyA", { ctrlKey: true });
+  assert(!pressed("#select-all"), "題目輸入框不觸發棋盤全選");
+  formSubmit();
+  assert(!get("#dialog-error").hidden, "錯誤題目有提示");
+  click(`#dialog ${action("close-dialog")}`);
+  await openPuzzle(EMPTY_PUZZLE);
+  click('[data-display="notes"]');
+
+  eq(get("#solve-panel").querySelectorAll("[data-tool]").length, 4, "四個主工具");
+  click(digit(7));
+  assert(pressed(digit(7)), "未選格時數字面板顯示高亮");
+  click(digit(7));
+  assert(!pressed(digit(7)), "同數字再次輸入清除高亮");
+  click(digit(7));
+  click(cell(2));
+  assert(pressed(digit(7)), "選空格保留高亮");
+  key("Shift", "ShiftLeft", { shiftKey: true });
+  assert(pressed(tool("corner")), "Shift 即時暫用角落");
+  key("&", "Digit7", { shiftKey: true });
+  assert(hasLabel(2, "角落 7"), "從實體 Shift+7 辨識數字");
+  key("2", "Digit2", { ctrlKey: true, shiftKey: true });
+  assert(hasLabel(2, "候選 2"), "同時按住修飾鍵時中央優先");
+  key("Shift", "ShiftLeft", {}, "keyup");
+  assert(pressed(tool("normal")) && pressed(digit(7)), "放開修飾鍵恢復工具，保留高亮");
+  get(digit(5)).dispatchEvent(new frame.contentWindow.MouseEvent("click", { ctrlKey: true, bubbles: true }));
+  assert(hasLabel(2, "候選 2、5"), "Ctrl 加滑鼠數字面板暫用候選");
+  key("Backspace", "Backspace", { shiftKey: true });
+  assert(!hasLabel(2, "角落") && hasLabel(2, "候選 2、5"), "Shift+Backspace 只清角落");
+  key("Shift", "ShiftLeft", {}, "keyup");
+  click('[data-display="grid"]');
+  const beforeShift = stepCount();
+  key("&", "Digit7", { shiftKey: true });
+  eq(stepCount(), beforeShift, "九宮格 Shift+數字不改盤面");
+  key("Shift", "ShiftLeft", { shiftKey: true });
+  frame.contentWindow.dispatchEvent(new frame.contentWindow.Event("blur"));
+  assert(pressed(tool("normal")), "失焦重置暫時工具");
+
+  click(tool("color"));
+  click('[data-color="red"]');
+  click('[data-color-target="candidate"]');
+  get(`${cell(2)} [data-candidate="5"]`).click();
+  click('[data-color="green"]');
+  click('[data-color="blue"]');
+  const applied = stepCount();
+  assert(hasLabel(2, "候選 5 染色 藍、綠"), "候選保留獨立的兩種顏色");
+  click(action("checkpoint"));
+  await editCheckpoint("3D Medusa", "第一行\n第二行");
+  eq(stepCount(), applied, "大步文字不增加步數");
+
+  get("#live-history > summary").click();
+  await until(() => text("#live-entries").includes("第二行"), "即時歷史顯示多行內文");
+  const beforeReading = text("#elapsed");
+  await until(() => text("#elapsed") !== beforeReading, "閱讀解題過程繼續計時", 2300);
+  assert(text("#live-entries").includes("7 小步"), "大步區段包含每筆染色");
+  get("#live-entries details > summary").click();
+  click('#live-entries [data-preview="6"]');
+  eq(text("#heading"), "覆盤盤面", "開啟歷史預覽");
+  eq(text("#review-position"), "小步 6 / 7", "小步預覽定位");
+  assert(hasLabel(2, "候選 5 染色 綠"), "覆盤顯示純染色步驟");
+  const paused = text("#elapsed");
+  await sleep(1150);
+  eq(text("#elapsed"), paused, "歷史預覽期間不計時");
+  pressDigit(5);
+  assert(pressed(digit(5)) && get(`${cell(2)} [data-candidate="5"]`).classList.contains("highlight-mark"), "覆盤數字鍵只高亮小格");
+  click('[data-nav="next"]');
+  assert(hasLabel(2, "候選 5 染色 藍、綠"), "下一小步不跳過染色");
+  click(action("leave-review"));
+  eq(stepCount(), applied, "離開覆盤保留解題進度");
+  assert(hasLabel(2, "候選 5 染色 藍、綠"), "離開覆盤恢復原盤面");
+
+  click('[data-display="notes"]');
+  click(tool("color"));
+  key("a", "KeyA", { ctrlKey: true });
+  assert(pressed("#select-all"), "Ctrl+A 選取 81 格");
+  key("Delete", "Delete");
+  // Releasing Ctrl before Delete is part of the keyboard sequence.
+  assert(!hasLabel(2, "整格染色") && hasLabel(2, "候選 2、5"), "全盤清色保留候選");
+  key("z", "KeyZ", { ctrlKey: true });
+  assert(hasLabel(2, "整格染色 紅"), "Undo 還原整格色");
+  click('[data-display="grid"]');
+  assert(hasLabel(2, "候選 5 染色 藍、綠"), "Undo 還原先前隱藏的候選色");
+  click('#live-entries [data-checkpoint-index="7"]');
+  await editCheckpoint("修訂標題", "改過的\n大步內文");
+  assert(!get("#redo").disabled, "改寫舊大步不截斷 Redo");
+  key("z", "KeyZ", { ctrlKey: true, shiftKey: true });
+  assert(!hasLabel(2, "整格染色") && get("#redo").disabled, "快捷鍵重做清色");
+
+  click(tool("normal"));
+  click(cell(2));
+  click(digit(3));
+  assert(hasLabel(2, "填入 3") && get(cell(2)).classList.contains("highlight-value"), "填數和同步高亮");
+  click(cell(1));
+  assert(pressed(digit(3)), "點擊空格仍高亮前一數字");
+  get(cell(1)).focus();
+  key("ArrowRight", "ArrowRight");
+  assert(pressed(digit(3)), "方向鍵選到大數字會高亮");
+  click(action("unselect"));
+  assert(get(cell(2)).getAttribute("aria-pressed") === "false", "獨立取消選取");
+
+  openSession();
+  const beforeImport = text("#elapsed");
+  get("#session-input").value = "{}";
+  formSubmit();
+  assert(!get("#dialog-error").hidden || get("#dialog").open, "損壞的 JSON 留在對話框");
+  await sleep(1150);
+  eq(text("#elapsed"), beforeImport, "匯入期間停止有效解題計時");
+  assert(hasLabel(2, "填入 3"), "不合法的匯入保留現有盤面");
+
+  const finished = completedFixture();
+  const win = frame.contentWindow;
+  const transfer = new win.DataTransfer();
+  transfer.items.add(new win.File([serializeSession(finished)], "finished.json", { type: "application/json" }));
+  get("#session-file").files = transfer.files;
+  formSubmit();
+  await until(() => !get("#dialog").open && text("#board-status") === "已完成", "從檔案完整匯入已完成紀錄");
+  click(`#completion ${action("review")}`);
+  click('[data-nav="first"]');
+  click("#review-notes > summary");
+  click('#review-note-list [data-checkpoint-index="1"]');
+  await editCheckpoint("覆盤修訂", "完成後可直接編輯\n不用移動盤面");
+  eq(text("#review-position"), "小步 0 / 2", "在初始盤面編輯其他步的 checkpoint");
+
+  let copied;
+  Object.defineProperty(win.navigator, "clipboard", { configurable: true, value: { writeText: async value => { copied = value; } } });
+  click(action("exports"));
+  click(action("copy-session"));
+  await until(() => copied && !get("#dialog").open, "完整 JSON 文字匯出");
+  const exported = deserializeSession(copied);
+  eq(activePath(exported).checkpoints[0].title, "覆盤修訂", "匯出編輯後標題");
+  eq(activePath(exported).checkpoints[0].description, "完成後可直接編輯\n不用移動盤面", "匯出多行內文");
+  eq(activePath(exported).cursor, 2, "從覆盤第 0 步匯出仍保留完成進度");
+  eq(exported.completedAt, finished.completedAt, "保留第一次完成時間");
+
+  let file;
+  const createURL = win.URL.createObjectURL;
+  win.URL.createObjectURL = blob => { file = blob; return createURL.call(win.URL, blob); };
+  doc().addEventListener("click", event => { if (event.target.matches("a[download]")) event.preventDefault(); });
+  click(action("exports"));
+  click(action("download-session"));
+  assert(file instanceof win.Blob, "下載產生真正的 JSON 檔案");
+  eq(deserializeSession(await file.text()), exported, "下載檔與複製文字一致");
+
+  openSession();
+  get("#session-input").value = serializeSession(withBranches());
+  formSubmit();
+  await until(() => !get("#dialog").open && text("#heading") === "解題盤面", "從貼上文字匯入未完成紀錄");
+  assert(!get("#redo").disabled, "保留匯入前的 Redo 進度");
+  click(`#history-panel ${action("review")}`);
+  const select = get("#review-path");
+  eq(select.options.length, 2, "可切換至封存路徑");
+  select.selectedIndex = 0;
+  select.dispatchEvent(new win.Event("change", { bubbles: true }));
+  click('[data-nav="first"]');
+  click('[data-nav="last"]');
+  assert(text("#board-status").includes("衝突"), "覆盤保留中途錯誤填數");
+  click(action("leave-review"));
+  const restoredSteps = stepCount();
+  await loadFrame();
+  eq(stepCount(), restoredSteps, "重新整理可恢復歷史進度");
+  assert(!get("#redo").disabled, "重新整理可恢復 Redo");
+}
+
+async function runTests() {
+  run.disabled = true;
+  result.textContent = "執行中…";
+  const lines = [];
+  for (const [name, test] of [
+    ["空白 IndexedDB 完整往返｜逐路徑、逐盤面與逐步比較", exerciseEmptyDatabase],
+    ["手機寬度互動｜輸入、染色、大步、預覽與檔案／文字匯入匯出", exerciseInterface],
+  ]) {
+    try { await test(); lines.push("PASS  " + name); }
+    catch (error) { lines.push("FAIL  " + name + "\n" + (error.stack ?? error.message)); }
+    result.textContent = lines.join("\n");
+  }
+  result.dataset.outcome = lines.every(line => line.startsWith("PASS")) ? "pass" : "fail";
+  run.disabled = false;
+}
+run.addEventListener("click", runTests);
+if (new URL(location.href).searchParams.has("run")) runTests();

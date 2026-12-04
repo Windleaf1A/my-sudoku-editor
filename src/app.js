@@ -1,0 +1,956 @@
+import { DIGITS, COLORS, EXAMPLE, EMPTY_PUZZLE, boardString, candidateText, coordinate, findConflicts,
+  initialBoard, parsePuzzle, row, col } from "./board.js";
+import { activePath, audit, boardAt, changeCheckpoint, commit, createClock, createSession, moveCursor, reviewIndex } from "./history.js";
+import { importSession, openStorage, serializeSession, sessionSummary } from "./storage.js";
+import { $, button, clearSelection, dateString, digitFromKey, effectiveTool, element, initBoard, isCandidateColor, normalDigitIntent, pressed, renderBoard,
+  selectAll, selectCell, selectMark, timeString, viewFor } from "./view.js";
+
+const cells = initBoard();
+const clock = createClock();
+const sessions = new Map();
+const dialog = $("dialog");
+let storage;
+let session;
+let screen = "solve";
+let draft;
+let solveView;
+let view;
+let review;
+let submitDialog;
+let afterDialog;
+let ready = false;
+let feedbackTimer;
+let lastTickSave = 0;
+let liveMode = "checkpoints";
+let liveKey;
+let reviewNoteKey;
+let modifiers = {};
+
+const actionLabels = {
+  place: "填入或替換大數字", "clear-value": "清除大數字", corner: "切換角落標記",
+  "clear-corner": "清除角落標記", candidate: "切換中央候選", "clear-candidate": "清除中央候選",
+  "auto-fill": "自動填候選", color: "切換染色", "clear-color": "清除染色", "clear-all-colors": "清除全盤染色",
+};
+const fieldLabels = {
+  value: "大數字", cornerMarks: "角落", candidates: "候選", candidateColors: "候選色",
+  cellColors: "整格色", candidatesInitialized: "候選初始化",
+};
+const elapsed = () => clock.elapsed(session.elapsedMs);
+const displayedPath = () => session.paths.find(path => path.id === review.pathId);
+const canEdit = () => screen === "solve" && !session.completedAt;
+const currentTool = (keys = modifiers) => canEdit() ? effectiveTool(view.tool, keys) : "normal";
+const modifierKeys = event => ({ shift: event.shiftKey, center: event.ctrlKey || event.metaKey });
+const highlightToggle = digit => { view.highlight = digit === view.highlight ? null : digit; };
+function highlightCell(i) {
+  const { value } = board()[i];
+  if (value !== null) view.highlight = value;
+}
+const board = () => screen === "editor" ? draft : screen === "review"
+  ? boardAt(session, displayedPath(), review.index) : boardAt(session);
+const displayButtons = [...document.querySelectorAll("[data-display]")];
+const toolButtons = [...document.querySelectorAll("[data-tool]")];
+const colorTargetButtons = [...document.querySelectorAll("[data-color-target]")];
+const navButtons = [...document.querySelectorAll("[data-nav]")];
+const digitButtons = DIGITS.map(digit => button(digit, { digit }));
+$("digits").append(...digitButtons);
+const paletteButtons = Object.entries(COLORS).map(([id, { label, fill }]) => {
+  const swatch = button(label, { color: id });
+  swatch.style.setProperty("--swatch", fill);
+  swatch.setAttribute("aria-label", `${label}色`);
+  return swatch;
+});
+$("palette").append(...paletteButtons);
+
+function feedback(message, error = false) {
+  clearTimeout(feedbackTimer);
+  $("feedback").textContent = message;
+  $("feedback").dataset.error = error;
+  feedbackTimer = setTimeout(() => { $("feedback").textContent = ""; }, 6000);
+}
+
+function storageError(error) {
+  $("storage-error").hidden = false;
+  $("storage-error").textContent = `本機儲存失敗。請先匯出 Session JSON 保存進度。 ${error.message ?? error}`;
+}
+
+function save(makeActive = false, item = session) {
+  if (!storage || item.id === deletingId) return;
+  const snapshot = item === session ? { ...item, elapsedMs: elapsed() } : item;
+  storage.save(snapshot, makeActive).catch(storageError);
+}
+
+function stamp() {
+  session.elapsedMs = clock.stop(session.elapsedMs);
+  if (session.timerRunning) clock.start();
+  return session.elapsedMs;
+}
+
+function pause(reason, automatic = false) {
+  if (!session.timerRunning) return;
+  session.elapsedMs = clock.stop(session.elapsedMs);
+  session.timerRunning = false;
+  session.autoPaused = automatic;
+  audit(session, "timer-pause", session.elapsedMs, { reason });
+  save();
+}
+
+function resume(reason) {
+  if (session.timerRunning || session.completedAt || document.hidden || screen !== "solve") return;
+  session.timerRunning = true;
+  session.autoPaused = false;
+  clock.start();
+  audit(session, "timer-resume", session.elapsedMs, { reason });
+  save();
+}
+
+function enterSession(item, nextScreen = "solve") {
+  if (session === item) stamp();
+  else if (session) pause("switch-session", true);
+  clock.reset();
+  session = item;
+  sessions.set(item.id, item);
+  screen = nextScreen;
+  solveView = viewFor(item.settings.display, item.settings.tool);
+  modifiers = {};
+  view = solveView;
+  if (nextScreen === "review") {
+    view = viewFor(item.settings.display);
+    review = { pathId: item.activePathId, index: activePath(item).cursor };
+    reviewNoteKey = undefined;
+    pause("review", true);
+  } else if (item.timerRunning && !document.hidden) clock.start();
+  else if (item.timerRunning) pause("background", true);
+  else if (item.autoPaused) resume("return");
+  save(true);
+  render();
+}
+
+function newSession(puzzle) {
+  const item = createSession(puzzle, { ...session?.settings, tool: "normal" });
+  item.autoPaused = !item.completedAt;
+  enterSession(item);
+}
+
+function apply(action) {
+  if (!canEdit()) return;
+  if (!commit(session, action, stamp())) return;
+  if (session.completedAt) clock.reset();
+  save();
+}
+
+function editDraft(digit) {
+  if (view.selected.size !== 1) return;
+  const i = view.selected.values().next().value;
+  draft[i] = { ...draft[i], value: digit, given: digit };
+}
+
+function pickDigit(digit, tool = currentTool()) {
+  if (screen === "editor") {
+    editDraft(digit);
+    return;
+  }
+  if (tool === "normal") {
+    const intent = normalDigitIntent(board(), view.selected, !canEdit());
+    if (intent === "highlight") highlightToggle(digit);
+    else if (intent === "multiple") feedback("請選取一格來填入大數字。");
+    else if (intent === "place") {
+      apply({ kind: "place", digit, cells: [...view.selected] });
+      view.highlight = digit;
+    }
+    return;
+  }
+  if (tool === "corner" && view.display === "grid") return;
+  if (tool === "color") {
+    if (isCandidateColor(view, tool) && view.anchor !== null && board()[view.anchor].candidates.includes(digit)) {
+      selectMark(view, view.anchor, digit, view.multi);
+    }
+    return;
+  }
+  apply({ kind: tool === "corner" ? "corner" : "candidate", digit, cells: [...view.selected] });
+}
+
+function colorAction(kind, color) {
+  const target = isCandidateColor(view) ? "candidate" : "cell";
+  const candidates = view.allSelected
+    ? board().flatMap((cell, i) => cell.candidates.map(digit => ({ i, digit }))) : [...view.marks.values()];
+  if (kind === "color" && !(target === "cell" ? view.selected.size : candidates.length)) {
+    feedback(target === "cell" ? "請先選取格子。" : "請先選取盤面上的候選數字。");
+    return;
+  }
+  apply({ kind, color, target, cells: [...view.selected], candidates });
+}
+
+function clearEntry(tool = currentTool()) {
+  if (screen === "editor") editDraft(null);
+  else if (!canEdit()) view.highlight = null;
+  else if (tool === "corner" && view.display === "grid") return;
+  else if (tool === "color") {
+    if (view.allSelected) apply({ kind: "clear-all-colors" });
+    else colorAction("clear-color");
+  } else {
+    const kind = { normal: "clear-value", corner: "clear-corner", center: "clear-candidate" }[tool];
+    apply({ kind, cells: [...view.selected] });
+  }
+}
+
+function changeDisplay(display) {
+  view.display = display;
+  if (display === "grid" && view.tool === "corner") view.tool = "center";
+  if (display === "notes") {
+    view.colorTarget = "cell";
+    view.marks.clear();
+  }
+  if (screen === "solve" && session.settings.display !== display) {
+    session.settings.display = display;
+    session.settings.tool = view.tool;
+    save();
+  }
+}
+
+function changeTool(tool) {
+  if (!canEdit() || (tool === "corner" && view.display === "grid")) return;
+  if (tool !== "color") view.marks.clear();
+  view.tool = tool;
+  if (session.settings.tool !== tool) {
+    session.settings.tool = tool;
+    save();
+  }
+}
+
+function enterEditor(puzzle) {
+  if (screen === "solve") pause("editor", true);
+  screen = "editor";
+  draft = initialBoard(puzzle);
+  view = viewFor();
+  selectCell(view, 0);
+}
+
+function leaveEditor() {
+  screen = "solve";
+  view = solveView;
+  if (session.autoPaused) resume("return");
+}
+
+function enterReview(index = activePath(session).cursor) {
+  pause("review", true);
+  screen = "review";
+  view = viewFor(solveView.display);
+  review = { pathId: session.activePathId, index };
+  reviewNoteKey = undefined;
+}
+
+function leaveReview() {
+  screen = "solve";
+  view = solveView;
+  if (session.autoPaused) resume("return");
+}
+
+function checkpoints(path) {
+  return path.checkpoints.map(point => button(`${point.historyIndex} · ${point.title || "未命名大步"}`,
+    { checkpointIndex: point.historyIndex }));
+}
+
+function liveSteps(path, start, end) {
+  const list = element("div", undefined, "live-steps");
+  for (let index = start; index <= end; index++) {
+    const step = path.steps[index - 1];
+    const entry = button(`第 ${index} 步 · ${step ? actionLabels[step.action] : "初始盤面"}`, { preview: index });
+    const timed = step?.elapsedMs ?? 0;
+    const status = index === path.cursor ? " · 解題進度" : index > path.cursor ? " · 可重做" : "";
+    entry.append(element("span", timeString(timed) + status));
+    if (index === path.cursor) entry.setAttribute("aria-current", "step");
+    list.append(entry);
+  }
+  return list;
+}
+
+function liveGroup(path, point, start, end, expanded) {
+  const group = element("article", undefined, "history-group");
+  group.append(element("h3", point ? point.title || "未命名大步" : "尚未標記大步"));
+  if (point?.description) group.append(element("p", point.description, "checkpoint-description"));
+  const stepCount = Math.max(0, end - start + 1);
+  const created = point ? ` · 標記於 ${dateString(point.createdAt)}` : "";
+  const boardTime = point ? ` · 盤面時間 ${timeString(point.boardElapsedMs)}` : "";
+  group.append(element("p", `${stepCount} 小步${boardTime}${created}`, "hint"));
+  if (point) {
+    const actions = element("div", undefined, "button-row");
+    actions.append(button("預覽大步盤面", { preview: point.historyIndex }),
+      button("編輯大步", { checkpointIndex: point.historyIndex }, "quiet"));
+    group.append(actions);
+  }
+  if (stepCount) {
+    const details = element("details");
+    details.dataset.liveGroup = point?.id ?? "tail";
+    details.open = expanded.has(details.dataset.liveGroup);
+    details.append(element("summary", `查看 ${stepCount} 個小步`), liveSteps(path, start, end));
+    group.append(details);
+  }
+  return group;
+}
+
+function renderLiveHistory(path) {
+  const panel = $("live-history");
+  panel.hidden = screen !== "solve";
+  if (panel.hidden) return;
+  $("live-count").textContent = `${path.steps.length} 小步`;
+  if (!panel.open) return;
+  const key = JSON.stringify([liveMode, path.id, path.steps.length, path.cursor, path.checkpoints]);
+  if (key === liveKey) return;
+  liveKey = key;
+  for (const node of panel.querySelectorAll("[data-history-mode]")) pressed(node, node.dataset.historyMode === liveMode);
+  const entries = $("live-entries");
+  const expanded = new Set([...entries.querySelectorAll("details[open]")].map(node => node.dataset.liveGroup));
+  if (liveMode === "steps") {
+    entries.replaceChildren(liveSteps(path, 0, path.steps.length));
+    return;
+  }
+  let start = 1;
+  const groups = [];
+  for (const point of path.checkpoints) {
+    groups.push(liveGroup(path, point, start, point.historyIndex, expanded));
+    start = point.historyIndex + 1;
+  }
+  if (start <= path.steps.length) groups.push(liveGroup(path, null, start, path.steps.length, expanded));
+  entries.replaceChildren(...(groups.length ? groups : [element("p", "盤面變更與大步會顯示在這裡。", "hint")]));
+}
+
+$("live-history").addEventListener("toggle", () => {
+  if (ready) renderLiveHistory(activePath(session));
+});
+
+function renderTimer() {
+  $("elapsed").textContent = timeString(elapsed());
+  $("timer-toggle").textContent = session.timerRunning ? "暫停" : "繼續";
+}
+
+function renderTools(currentBoard) {
+  const edit = canEdit();
+  const tool = currentTool();
+  const coloring = edit && tool === "color";
+  const candidateColor = isCandidateColor(view, tool);
+  $("display-panel").hidden = screen === "editor";
+  $("solve-panel").querySelector("h2").textContent = edit ? "解題工具" : screen === "editor" ? "輸入給定數字" : "盤面檢視";
+  $("solve-panel").querySelector(".tools").hidden = !edit;
+  $("editor-panel").hidden = screen !== "editor";
+  $("assist-panel").hidden = !edit;
+  $("history-panel").hidden = !edit;
+  $("review-panel").hidden = screen !== "review";
+  $("color-panel").hidden = !coloring;
+  $("color-targets").hidden = view.display === "notes";
+  $("clear-entry").hidden = coloring;
+  $("select-all").hidden = !edit;
+  $("multi").hidden = !edit;
+  $("selection-actions").hidden = false;
+  $("unselect").disabled = view.selected.size === 0;
+  $("digits").hidden = coloring && !candidateColor;
+  $("tool-hint").hidden = false;
+
+  for (const node of displayButtons) pressed(node, node.dataset.display === view.display);
+  for (const node of toolButtons) {
+    const name = node.dataset.tool;
+    node.disabled = name === "corner" && view.display === "grid";
+    node.title = node.disabled ? "切換至角落＋中央模式以編輯角落標記" : "";
+    if (node.disabled) node.setAttribute("aria-label", node.title);
+    else node.removeAttribute("aria-label");
+    pressed(node, tool === name);
+  }
+  for (const node of colorTargetButtons) pressed(node, node.dataset.colorTarget === view.colorTarget);
+  for (const node of digitButtons) {
+    pressed(node, view.highlight === Number(node.dataset.digit));
+    node.disabled = coloring && (view.anchor === null || !currentBoard[view.anchor].candidates.includes(Number(node.dataset.digit)));
+  }
+  for (const node of paletteButtons) {
+    const { color } = node.dataset;
+    const marked = candidateColor ? [...view.marks.values()].map(({ i, digit }) => currentBoard[i].candidateColors[digit] ?? [])
+      : [...view.selected].map(i => currentBoard[i].cellColors);
+    pressed(node, marked.length > 0 && marked.every(colors => colors.includes(color)));
+  }
+
+  pressed($("multi"), view.multi);
+  pressed($("select-all"), view.allSelected);
+  const selection = view.allSelected ? "已全選 81 格" : view.selected.size ? `已選 ${view.selected.size} 格` : "尚未選取格子";
+  const hints = {
+    normal: `${selection}。${view.selected.size ? "填數時同步高亮。" : "按數字切換高亮。"}`,
+    corner: view.display === "grid" ? "九宮格模式停用角落標記。" : `${selection}。角落筆記獨立於中央候選。`,
+    center: `${selection}。再次輸入同一數字可消去候選。`,
+    color: candidateColor ? `${view.allSelected ? "已全選所有候選" : `已選 ${view.marks.size} 個候選`}。點選候選數字後套用顏色。`
+      : `${selection}。每格最多四種顏色。`,
+  };
+  const highlight = view.highlight ? `目前高亮 ${view.highlight}。` : "";
+  $("tool-hint").textContent = screen === "editor" ? "點選格子，再輸入要固定的數字。"
+    : edit ? hints[tool] + highlight : (highlight || "選擇要凸顯的數字。");
+}
+
+function printChangeValue(value) {
+  if (value === null) return "空";
+  if (typeof value === "boolean") return value ? "是" : "否";
+  if (Array.isArray(value)) return value.map(item => COLORS[item]?.label ?? item).join("、") || "無";
+  if (typeof value === "object") return Object.entries(value)
+    .map(([digit, colors]) => `${digit}［${printChangeValue(colors)}］`).join("、") || "無";
+  return String(value);
+}
+
+function renderReview() {
+  const path = displayedPath();
+  const { index } = review;
+  const count = path.steps.length;
+  const checkpoint = [...path.checkpoints].reverse().find(point => point.historyIndex <= index);
+  $("review-position").textContent = `小步 ${index} / ${count}`;
+  $("review-checkpoint").textContent = checkpoint ? `大步 ${checkpoint.historyIndex} · ${checkpoint.title || "未命名"}` : "";
+  const pathSelect = $("review-path");
+  if (pathSelect.options.length !== session.paths.length || pathSelect.value !== path.id) {
+    pathSelect.replaceChildren(...session.paths.map((item, i) => {
+      const option = element("option", item === activePath(session) ? "目前解題路徑" : `封存路徑 ${i + 1}（${item.steps.length} 步）`);
+      option.value = item.id;
+      return option;
+    }));
+    pathSelect.value = path.id;
+  }
+  const timeline = $("timeline");
+  timeline.max = count;
+  timeline.value = index;
+  timeline.disabled = count === 0;
+  const notes = $("review-notes");
+  notes.hidden = !path.checkpoints.length;
+  const noteKey = JSON.stringify([path.id, path.checkpoints]);
+  if (reviewNoteKey !== noteKey) {
+    $("review-note-list").replaceChildren(...checkpoints(path));
+    reviewNoteKey = noteKey;
+  }
+  $("timeline-points").replaceChildren(...checkpoints(path).map(node => {
+    node.title = node.textContent;
+    node.setAttribute("aria-label", node.textContent);
+    node.textContent = "";
+    node.style.left = `${Number(node.dataset.checkpointIndex) / Math.max(1, count) * 100}%`;
+    node.dataset.jump = node.dataset.checkpointIndex;
+    delete node.dataset.checkpointIndex;
+    return node;
+  }));
+  for (const node of navButtons) node.disabled = reviewIndex(path, index, node.dataset.nav) === index;
+  const step = path.steps[index - 1];
+  const detail = $("review-details");
+  detail.replaceChildren(
+    element("strong", step ? actionLabels[step.action] : "初始盤面"),
+    element("p", `${dateString(step?.timestamp ?? session.startedAt)} · 有效時間 ${timeString(step?.elapsedMs ?? 0)}`, "hint"),
+  );
+  if (checkpoint?.description) detail.append(element("p", checkpoint.description, "checkpoint-description"));
+  if (!step) return;
+  const list = element("ul");
+  for (const change of step.changes) {
+    const source = change.source === "auto-elimination" ? " · 同儕自動消去" : change.source === "auto-fill" ? " · 自動填候選" : "";
+    list.append(element("li", `${coordinate(change.cellIndex)} ${fieldLabels[change.field]} · ${printChangeValue(change.before)} → ${printChangeValue(change.after)}${source}`));
+  }
+  const changes = element("details");
+  changes.append(element("summary", `${step.changes.length} 項盤面變更`), list);
+  detail.append(changes);
+}
+
+function render() {
+  if (!session) return;
+  const currentBoard = board();
+  const conflicts = findConflicts(currentBoard);
+  const path = activePath(session);
+  $("heading").textContent = { solve: "解題盤面", editor: "編輯題目", review: "覆盤盤面" }[screen];
+  $("board-meta").textContent = `標準 9 × 9 · ${currentBoard.filter(cell => cell.given !== null).length} 個給定數字`;
+  $("timer-panel").hidden = screen !== "solve";
+  $("timer-toggle").disabled = Boolean(session.completedAt);
+  $("export-action").hidden = screen === "editor";
+  renderTimer();
+  renderBoard(cells, currentBoard, view, conflicts, currentTool());
+  const complete = screen === "solve" && session.completedAt;
+  const status = $("board-status");
+  status.dataset.status = conflicts.size ? "conflict" : complete ? "complete" : "progress";
+  status.textContent = conflicts.size ? `${conflicts.size} 格數字衝突`
+    : complete ? "已完成" : `${currentBoard.filter(cell => cell.value !== null).length} / 81 格已填`;
+  $("completion").hidden = !complete;
+  if (complete) {
+    const actualMs = Date.parse(session.completedAt) - Date.parse(session.startedAt);
+    $("completion-detail").textContent = `有效時間 ${timeString(session.completedElapsedMs)} · 實際經過 ${timeString(actualMs)} · ${path.cursor} 小步 · ${path.checkpoints.length} 大步`;
+  }
+  renderTools(currentBoard);
+  $("undo").disabled = path.cursor === 0;
+  $("redo").disabled = path.cursor === path.steps.length;
+  $("step-count").textContent = `${path.cursor} / ${path.steps.length} 小步`;
+  $("solve-checkpoints").hidden = path.checkpoints.length === 0;
+  $("solve-checkpoints").replaceChildren(...checkpoints(path));
+  renderLiveHistory(path);
+  if (screen === "editor") $("draft-string").textContent = boardString(currentBoard);
+  if (screen === "review") renderReview();
+}
+
+let suspendedForImport = false;
+let dialogBusy = false;
+let deletingId;
+
+function dialogError(message) {
+  $("dialog-error").textContent = message;
+  $("dialog-error").hidden = !message;
+}
+
+function openDialog(title, children, actions = [], onSubmit, onClose) {
+  $("dialog-title").textContent = title;
+  $("dialog-body").replaceChildren(...children);
+  $("dialog-actions").replaceChildren(...actions);
+  dialogError("");
+  submitDialog = onSubmit;
+  afterDialog = onClose;
+  updateModifiers({});
+  if (!dialog.open) dialog.showModal();
+}
+
+function field(label, input) {
+  const node = element("label", undefined, "field");
+  node.append(element("span", label), input);
+  return node;
+}
+
+function submitButton(label) {
+  const node = button(label, {}, "primary");
+  node.type = "submit";
+  return node;
+}
+
+function confirmAction(title, message, label, action) {
+  openDialog(title, [element("p", message)], [submitButton(label)], async () => {
+    await action();
+    dialog.close();
+    render();
+  });
+}
+
+async function copy(text, label) {
+  try {
+    await navigator.clipboard.writeText(text);
+    dialog.close();
+    feedback(`已複製${label}。`);
+  } catch {
+    const textarea = element("textarea");
+    textarea.value = text;
+    textarea.readOnly = true;
+    openDialog(`複製${label}`, [field("請使用瀏覽器的複製功能", textarea)]);
+    textarea.focus();
+    textarea.select();
+  }
+}
+
+function openPuzzleImport() {
+  const input = element("textarea");
+  input.id = "puzzle-input";
+  input.placeholder = "貼上 81 個數字。用 0 或 . 代表空格。";
+  input.spellcheck = false;
+  input.setAttribute("autocapitalize", "off");
+  openDialog("匯入題目", [
+    field("81 字元題目字串", input),
+    button("帶入示範題", { action: "example" }),
+    button("匯入 Session JSON", { action: "import-session" }, "soft"),
+  ], [submitButton("開始解題")], () => {
+    const puzzle = parsePuzzle(input.value);
+    dialog.close();
+    newSession(puzzle);
+  });
+  input.focus();
+}
+
+function openSessionImport() {
+  suspendedForImport = session.timerRunning;
+  if (suspendedForImport) session.elapsedMs = clock.stop(session.elapsedMs);
+  const file = element("input");
+  file.id = "session-file";
+  file.type = "file";
+  file.accept = ".json,application/json";
+  const input = element("textarea");
+  input.id = "session-input";
+  input.placeholder = "貼上 Session JSON";
+  input.spellcheck = false;
+  openDialog("匯入 Session JSON", [
+    field("選擇 JSON 檔案", file),
+    field("或貼上 JSON 文字", input),
+    element("p", "匯入會建立獨立紀錄。匯入期間暫停有效解題計時。", "hint"),
+  ], [submitButton("匯入解題紀錄")], async () => {
+    if (!storage) throw new Error("瀏覽器目前無法寫入本機資料庫。");
+    if (!file.files.length && !input.value.trim()) throw new Error("請選擇 JSON 檔案或貼上 JSON 文字。");
+    const json = file.files.length ? await file.files[0].text() : input.value;
+    const item = await importSession(json, storage);
+    suspendedForImport = false;
+    dialog.close();
+    enterSession(item);
+    feedback("已匯入完整解題紀錄。");
+  }, () => {
+    if (suspendedForImport && !document.hidden) {
+      if (session.timerRunning) clock.start();
+      else if (session.autoPaused) resume("return");
+    }
+    suspendedForImport = false;
+  });
+}
+
+function openExports() {
+  openDialog("複製與匯出", [
+    button("複製原始題目字串", { action: "copy-puzzle" }),
+    button("複製此盤面的大數字字串", { action: "copy-board" }),
+    button("複製此盤面的候選文字", { action: "copy-candidates" }),
+    element("p", "Session JSON 包含完整步驟、時間、大步與封存分支。", "hint"),
+    button("下載 Session JSON", { action: "download-session" }, "primary"),
+    button("複製 Session JSON", { action: "copy-session" }),
+  ]);
+}
+
+function exportJSON() {
+  return serializeSession({ ...session, elapsedMs: elapsed() });
+}
+
+function downloadSession() {
+  const url = URL.createObjectURL(new Blob([exportJSON()], { type: "application/json" }));
+  const link = element("a");
+  link.href = url;
+  link.download = `sudoku-session-${session.startedAt.slice(0, 10)}-${session.id.slice(0, 8)}.json`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  dialog.close();
+  feedback("已下載 Session JSON。");
+}
+
+function openLibrary() {
+  const list = element("div", undefined, "library-list");
+  const ordered = [...sessions.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  for (const item of ordered) {
+    const summary = sessionSummary(item);
+    const entry = element("article", undefined, "library-item");
+    const date = element("time", dateString(item.startedAt));
+    date.dateTime = item.startedAt;
+    const title = `${summary.givens} 個給定數字 · ${item.completedAt ? "完成" : "未完成"}${item.id === session.id ? " · 目前題目" : ""}`;
+    const actions = element("div", undefined, "button-row");
+    actions.append(
+      button(item.completedAt ? "開啟" : "繼續解題", { sessionId: item.id, library: "solve" }),
+      button("覆盤", { sessionId: item.id, library: "review" }),
+      button("刪除", { sessionId: item.id, library: "delete" }, "quiet"),
+    );
+    entry.append(element("strong", title), date,
+      element("p", `${timeString(item === session ? elapsed() : item.elapsedMs)} · ${summary.steps} 小步 · ${summary.checkpoints} 大步`, "hint"),
+      actions);
+    list.append(entry);
+  }
+  if (!list.childElementCount) list.append(element("p", "目前沒有解題紀錄。", "hint"));
+  openDialog("題目歷史", [list, button("匯入 Session JSON", { action: "import-session" })]);
+}
+
+function pickLibraryItem(id, action) {
+  const item = sessions.get(id);
+  if (action === "delete") {
+    confirmAction("刪除解題紀錄", "這筆紀錄的歷史和封存分支會一併移除。", "刪除紀錄", async () => {
+      const fallback = [...sessions.values()].find(candidate => candidate.id !== id);
+      deletingId = id;
+      try { await storage?.remove(id, item === session ? fallback?.id : undefined); }
+      finally { deletingId = undefined; }
+      if (item === session) {
+        // The durable removal has completed. Do not save the record while switching.
+        session = null;
+        clock.reset();
+        if (fallback) enterSession(fallback);
+        else newSession(EXAMPLE);
+      }
+      sessions.delete(id);
+    });
+    return;
+  }
+  dialog.close();
+  if (item === session && screen === "solve" && action === "review") enterReview();
+  else enterSession(item, action);
+}
+
+function openCheckpoint(index = activePath(session).cursor, path = activePath(session)) {
+  const point = path.checkpoints.find(item => item.historyIndex === index);
+  const title = element("input");
+  title.type = "text";
+  title.id = "checkpoint-title";
+  title.value = point?.title ?? "";
+  title.placeholder = "例如 XY-chain";
+  const description = element("textarea");
+  description.id = "checkpoint-description";
+  description.value = point?.description ?? "";
+  description.placeholder = "記錄推理過程、鏈的構造或消去結果";
+  const actions = [submitButton(point ? "儲存大步" : "新增大步")];
+  if (point) actions.unshift(button("取消大步", { removeCheckpoint: index, pathId: path.id }));
+  openDialog(point ? `編輯第 ${index} 步的大步` : `標記第 ${index} 步為大步`,
+    [field("標題（選填）", title), field("內文（選填）", description)], actions, () => {
+      if (changeCheckpoint(session, { title: title.value, description: description.value }, stamp(), undefined, index, path.id)) save();
+      dialog.close();
+      render();
+    });
+  title.focus();
+}
+
+function openSettings() {
+  const toggle = element("input");
+  toggle.type = "checkbox";
+  toggle.checked = session.settings.autoEliminate;
+  toggle.id = "auto-eliminate";
+  const label = element("label");
+  label.append(toggle, document.createTextNode(" 填數時自動消去同儕的相同候選與角落標記"));
+  const shortcuts = element("dl", undefined, "shortcut-list");
+  const rows = [
+    ["1–9", "使用目前工具"], ["方向鍵", "移動格子或切換覆盤小步"],
+    ["N / K / C / G", "大數字、角落、中央候選、染色"],
+    ["Shift + 數字", "暫用角落。九宮格模式停用角落"],
+    ["Ctrl / Cmd + 數字", "暫用中央候選。瀏覽器可能保留此快捷鍵，可改按數字面板"],
+    ["V / A / M", "切換顯示、補候選、標記大步"], ["Ctrl / Cmd + A", "全選棋盤"],
+    ["Ctrl / Cmd + Z", "復原"], ["Ctrl / Cmd + Shift + Z", "重做"],
+    ["Delete / Backspace", "清除目前工具的項目"], ["Escape", "清除高亮或選取"],
+    ["Shift + ← / →", "上一大步或下一大步"], ["Home / End", "覆盤初始或最後一步"],
+  ];
+  for (const [key, description] of rows) {
+    const term = element("dt");
+    term.append(element("kbd", key));
+    shortcuts.append(term, element("dd", description));
+  }
+  openDialog("設定與快捷鍵", [
+    label,
+    element("p", "有效時間會在切換背景、匯入紀錄、編輯題目或進入覆盤時暫停。", "hint"),
+    shortcuts,
+  ], [submitButton("儲存設定")], () => {
+    session.settings.autoEliminate = toggle.checked;
+    save();
+    dialog.close();
+    render();
+  });
+}
+
+function openAudit() {
+  const labels = {
+    transaction: "盤面操作", fork: "封存並建立分支", undo: "復原", redo: "重做", complete: "完成",
+    "checkpoint-create": "新增大步", "checkpoint-edit": "編輯大步", "checkpoint-remove": "取消大步",
+    "timer-pause": "暫停計時", "timer-resume": "繼續計時",
+  };
+  const list = element("ol", undefined, "audit-list");
+  for (const event of session.auditLog) {
+    const step = event.pathId && session.paths.find(path => path.id === event.pathId)?.steps[event.historyIndex - 1];
+    const operation = event.type === "transaction" && step ? actionLabels[step.action] : labels[event.type];
+    const label = event.title ? ` · ${event.title}` : "";
+    list.append(element("li", `${operation} · ${dateString(event.timestamp)} · ${timeString(event.elapsedMs)}${label}`));
+  }
+  openDialog("操作日誌", [list.childElementCount ? list : element("p", "尚無操作事件。", "hint")]);
+}
+
+function moveHistory(direction) {
+  if (canEdit() && moveCursor(session, direction, stamp())) save();
+}
+
+const actions = {
+  import: openPuzzleImport,
+  "import-session": openSessionImport,
+  example: () => { $("puzzle-input").value = EXAMPLE; $("puzzle-input").focus(); },
+  new: () => openDialog("新題", [
+    button("從空白盤面建題", { action: "edit-blank" }, "primary"),
+    button("編輯目前題目的原始給定數字", { action: "edit-givens" }),
+    button("開始示範題", { action: "restart-example" }),
+  ]),
+  "edit-blank": () => { dialog.close(); enterEditor(EMPTY_PUZZLE); },
+  "edit-givens": () => { dialog.close(); enterEditor(session.puzzle); },
+  "restart-example": () => { dialog.close(); newSession(EXAMPLE); },
+  "cancel-editor": leaveEditor,
+  start: () => newSession(boardString(draft)),
+  library: openLibrary,
+  settings: openSettings,
+  exports: openExports,
+  "copy-puzzle": () => copy(session.puzzle, "原始題目"),
+  "copy-board": () => copy(boardString(board()), "盤面大數字"),
+  "copy-candidates": () => copy(candidateText(board()), "候選盤面"),
+  "copy-session": () => copy(exportJSON(), " Session JSON"),
+  "download-session": downloadSession,
+  restart: () => newSession(session.puzzle),
+  review: () => enterReview(),
+  "leave-review": leaveReview,
+  timer: () => session.timerRunning ? pause("manual") : resume("manual"),
+  audit: openAudit,
+  undo: () => moveHistory(-1),
+  redo: () => moveHistory(1),
+  checkpoint: () => { if (canEdit()) openCheckpoint(); },
+  fill: () => apply({ kind: "auto-fill", all: false }),
+  recalculate: () => confirmAction("重新計算所有候選", "全部重算會依目前大數字產生合法候選，可能還原先前手動消去的數字。",
+    "全部重算", () => apply({ kind: "auto-fill", all: true })),
+  clear: event => clearEntry(currentTool(modifierKeys(event))),
+  unselect: () => clearSelection(view),
+  "clear-colors": () => apply({ kind: "clear-all-colors" }),
+  "select-all": () => { if (canEdit()) selectAll(view); },
+  multi: () => { view.multi = !view.multi; },
+  "close-dialog": () => { if (!dialogBusy) dialog.close(); },
+};
+
+function clickCell(i, event) {
+  const digit = Number(event.target.closest("[data-candidate]")?.dataset.candidate);
+  const toggle = event.metaKey || event.ctrlKey || view.multi;
+  if (isCandidateColor(view, currentTool(modifierKeys(event))) && digit && canEdit()) selectMark(view, i, digit, toggle || event.shiftKey);
+  else selectCell(view, i, canEdit() && event.shiftKey, canEdit() && toggle);
+  if (screen !== "editor") highlightCell(i);
+}
+
+document.addEventListener("click", event => {
+  if (!ready || dialogBusy) return;
+  const node = event.target.closest("button");
+  if (!node || node.disabled) return;
+  const data = node.dataset;
+  try {
+    if (data.cell !== undefined) clickCell(Number(data.cell), event);
+    else if (data.action) actions[data.action]?.(event);
+    else if (data.display) changeDisplay(data.display);
+    else if (data.tool) changeTool(data.tool);
+    else if (data.digit) pickDigit(Number(data.digit), currentTool(modifierKeys(event)));
+    else if (data.color) colorAction("color", data.color);
+    else if (data.colorTarget) { view.colorTarget = data.colorTarget; view.marks.clear(); }
+    else if (data.nav) review.index = reviewIndex(displayedPath(), review.index, data.nav);
+    else if (data.jump !== undefined) review.index = Number(data.jump);
+    else if (data.library) pickLibraryItem(data.sessionId, data.library);
+    else if (data.checkpointIndex !== undefined) openCheckpoint(Number(data.checkpointIndex),
+      screen === "review" ? displayedPath() : activePath(session));
+    else if (data.preview !== undefined) enterReview(Number(data.preview));
+    else if (data.historyMode) liveMode = data.historyMode;
+    else if (data.removeCheckpoint !== undefined) {
+      changeCheckpoint(session, null, stamp(), undefined, Number(data.removeCheckpoint), data.pathId);
+      save();
+      dialog.close();
+    } else return;
+    if (!dialog.open) render();
+  } catch (error) { feedback(error.message, true); }
+});
+
+$("timeline").addEventListener("input", event => {
+  review.index = Number(event.target.value);
+  render();
+});
+$("review-path").addEventListener("change", event => {
+  review.pathId = event.target.value;
+  review.index = review.pathId === session.activePathId ? activePath(session).cursor : displayedPath().steps.length;
+  render();
+});
+dialog.addEventListener("cancel", event => {
+  if (dialogBusy) event.preventDefault();
+});
+dialog.addEventListener("close", () => {
+  if (dialog.open) return;
+  afterDialog?.();
+  afterDialog = null;
+});
+$("dialog-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  if (!submitDialog || dialogBusy) return;
+  dialogBusy = true;
+  const submit = event.submitter;
+  if (submit) submit.disabled = true;
+  dialogError("");
+  try { await submitDialog(); }
+  catch (error) { dialogError(error.message); }
+  finally {
+    dialogBusy = false;
+    if (submit) submit.disabled = false;
+  }
+});
+
+function handleShortcut(event) {
+  const { key } = event;
+  const lower = key.toLowerCase();
+  const command = event.ctrlKey || event.metaKey;
+  const digit = digitFromKey(key, event.code ?? "");
+  if (command && (lower === "a" || lower === "z")) {
+    if (lower === "a" && canEdit()) selectAll(view);
+    else if (lower === "z" && canEdit()) moveHistory(event.shiftKey ? 1 : -1);
+    else return false;
+  } else if (event.altKey) return false;
+  else if (digit) pickDigit(digit);
+  else if (key === "Delete" || key === "Backspace") clearEntry();
+  else if (command) return false;
+  else if (key === "Escape") {
+    if (view.highlight !== null) view.highlight = null;
+    else clearSelection(view);
+  } else if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(key)) {
+    if (screen === "review") {
+      const direction = { Home: "first", End: "last", ArrowLeft: "prev", ArrowRight: "next" }[key];
+      if (!direction) return false;
+      review.index = reviewIndex(displayedPath(), review.index,
+        event.shiftKey && key.startsWith("Arrow") ? direction + "-point" : direction);
+    } else if (key.startsWith("Arrow")) {
+      const i = view.anchor ?? 0;
+      const r = Math.max(0, Math.min(8, row(i) + (key === "ArrowUp" ? -1 : key === "ArrowDown" ? 1 : 0)));
+      const c = Math.max(0, Math.min(8, col(i) + (key === "ArrowLeft" ? -1 : key === "ArrowRight" ? 1 : 0)));
+      const target = view.anchor === null ? 0 : r * 9 + c;
+      selectCell(view, target, canEdit() && event.shiftKey);
+      cells[target].focus();
+      if (screen !== "editor") highlightCell(target);
+    } else return false;
+  } else if (lower === "v" && screen !== "editor") changeDisplay(view.display === "notes" ? "grid" : "notes");
+  else if (lower === "a" && canEdit()) apply({ kind: "auto-fill", all: false });
+  else if (lower === "m" && canEdit()) openCheckpoint();
+  else {
+    const tool = { n: "normal", k: "corner", c: "center", g: "color" }[lower];
+    if (!tool || screen === "editor") return false;
+    changeTool(tool);
+  }
+  return true;
+}
+
+document.addEventListener("keydown", event => {
+  if (!ready || event.defaultPrevented || event.isComposing || dialog.open ||
+    event.target.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return;
+  updateModifiers(modifierKeys(event));
+  try {
+    if (!handleShortcut(event)) return;
+    event.preventDefault();
+    render();
+  } catch (error) { feedback(error.message, true); }
+});
+
+function updateModifiers(next) {
+  if (currentTool() === currentTool(next)) {
+    modifiers = next;
+    return;
+  }
+  modifiers = next;
+  if (ready) renderTools(board());
+}
+document.addEventListener("keyup", event => {
+  if (ready) updateModifiers(dialog.open ? {} : modifierKeys(event));
+});
+window.addEventListener("blur", () => { if (ready) updateModifiers({}); });
+
+document.addEventListener("visibilitychange", () => {
+  if (!ready) return;
+  if (document.hidden) { updateModifiers({}); pause("background", true); }
+  else if (session.autoPaused && !suspendedForImport) resume("return");
+  renderTimer();
+});
+window.addEventListener("pagehide", () => {
+  if (ready) pause("background", true);
+});
+window.addEventListener("pageshow", event => {
+  if (ready && event.persisted && session.autoPaused && !suspendedForImport) {
+    resume("return");
+    renderTimer();
+  }
+});
+setInterval(() => {
+  if (!ready || screen !== "solve" || !session.timerRunning || suspendedForImport) return;
+  renderTimer();
+  if (performance.now() - lastTickSave >= 1000) {
+    save();
+    lastTickSave = performance.now();
+  }
+}, 250);
+
+async function boot() {
+  try {
+    storage = await openStorage();
+    const library = await storage.load();
+    for (const item of library.sessions) sessions.set(item.id, item);
+    const saved = sessions.get(library.activeId) ?? library.sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+    if (saved) enterSession(saved);
+    else newSession(EXAMPLE);
+  } catch (error) {
+    storage = undefined;
+    storageError(error);
+    newSession(EXAMPLE);
+  }
+  ready = true;
+}
+
+boot();

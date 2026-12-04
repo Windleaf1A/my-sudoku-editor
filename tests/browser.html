@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>數獨工作台瀏覽器驗收</title>
+  <style>
+    body { font: 16px system-ui, sans-serif; margin: 1rem; }
+    pre { white-space: pre-wrap; }
+    iframe { width: min(100%, 390px); height: 610px; border: 1px solid #80988a; }
+  </style>
+  <script type="module" src="./browser.js"></script>
+</head>
+<body>
+  <h1>數獨工作台瀏覽器驗收</h1>
+  <button type="button" id="run">執行驗收</button>
+  <pre id="result" role="status">等待執行</pre>
+  <iframe id="app" title="手機寬度的數獨工作台"></iframe>
+</body>
+</html>

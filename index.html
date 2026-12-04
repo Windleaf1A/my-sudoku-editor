@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="支援候選筆記、推理染色與逐步覆盤的本機數獨編輯器。">
+  <meta name="theme-color" content="#f3f5f0">
+  <title>數獨工作台</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./src/app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <span>數獨工作台</span>
+      </div>
+      <nav class="top-actions" aria-label="題目與設定">
+        <button type="button" data-action="import">匯入題目</button>
+        <button type="button" data-action="new">新題</button>
+        <button type="button" data-action="library">題目歷史</button>
+        <button type="button" data-action="settings" class="quiet">設定與快捷鍵</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <div class="workspace-heading">
+      <div>
+        <h1 id="heading">解題盤面</h1>
+        <p id="board-meta" class="muted"></p>
+      </div>
+      <div class="timer" id="timer-panel">
+        <div><span class="timer-label">有效解題時間</span><time id="elapsed">00:00:00</time></div>
+        <button id="timer-toggle" type="button" data-action="timer">暫停</button>
+      </div>
+    </div>
+    <div id="storage-error" class="notice error" role="alert" hidden></div>
+
+    <div class="workspace-grid">
+      <section class="board-area" aria-labelledby="heading">
+        <div class="board-frame">
+          <div aria-hidden="true" class="column-labels"></div>
+          <div aria-hidden="true" class="row-labels"></div>
+          <div id="board" class="board" role="group" aria-label="9 × 9 數獨盤面"></div>
+        </div>
+        <div class="board-footer">
+          <span id="board-status" class="board-status" data-status="progress" role="status">正在讀取題目…</span>
+          <button type="button" class="quiet" data-action="exports" id="export-action">複製與匯出</button>
+        </div>
+        <div class="notice success" id="completion" hidden>
+          <p id="completion-detail"></p>
+          <div class="button-row">
+            <button type="button" class="primary" data-action="review">覆盤</button>
+            <button type="button" data-action="restart">重新解題</button>
+          </div>
+        </div>
+        <div id="feedback" class="feedback" role="status" aria-live="polite"></div>
+        <details id="live-history" class="live-history">
+          <summary>解題過程 <span id="live-count" class="mono"></span></summary>
+          <div class="live-history-body">
+            <div class="segments" aria-label="歷史顯示方式">
+              <button type="button" data-history-mode="checkpoints" aria-pressed="true">大步</button>
+              <button type="button" data-history-mode="steps" aria-pressed="false">全部小步</button>
+            </div>
+            <div id="live-entries"></div>
+          </div>
+        </details>
+      </section>
+
+      <aside class="controls" aria-label="數獨操作">
+        <section class="control-card" id="display-panel">
+          <h2>候選顯示</h2>
+          <div class="segments modes" aria-label="候選顯示模式">
+            <button type="button" data-display="notes" aria-pressed="true">角落＋中央</button>
+            <button type="button" data-display="grid" aria-pressed="false">九宮格候選</button>
+          </div>
+        </section>
+
+        <section class="control-card" id="solve-panel">
+          <h2>解題工具</h2>
+          <div class="tools" aria-label="解題工具">
+            <button type="button" data-tool="normal"><span>大數字</span><kbd>N</kbd></button>
+            <button type="button" data-tool="corner"><span>角落</span><kbd>K</kbd></button>
+            <button type="button" data-tool="center"><span>中央／候選</span><kbd>C</kbd></button>
+            <button type="button" data-tool="color"><span>染色</span><kbd>G</kbd></button>
+          </div>
+          <div class="tool-options" id="tool-options">
+            <div id="color-panel" hidden>
+              <div id="color-targets" class="segments" aria-label="染色目標">
+                <button type="button" data-color-target="cell">整格</button>
+                <button type="button" data-color-target="candidate">個別候選</button>
+              </div>
+              <div class="palette" id="palette" aria-label="色票"></div>
+              <div class="button-row color-actions">
+                <button type="button" data-action="clear">清除染色</button>
+                <button type="button" data-action="clear-colors">清除全部染色</button>
+              </div>
+            </div>
+            <p id="tool-hint" class="hint"></p>
+            <div id="digits" class="digits" aria-label="數字面板"></div>
+            <div id="selection-actions" class="button-row tool-actions">
+              <button type="button" data-action="clear" id="clear-entry">清除</button>
+              <button type="button" data-action="select-all" id="select-all">全選</button>
+              <button type="button" data-action="multi" id="multi" aria-pressed="false">多選</button>
+              <button type="button" data-action="unselect" id="unselect">取消選取</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="control-card" id="assist-panel">
+          <h2>候選操作</h2>
+          <div class="button-row">
+            <button type="button" data-action="fill" class="soft">補齊未填候選 <kbd>A</kbd></button>
+            <button type="button" data-action="recalculate">全部重算</button>
+          </div>
+        </section>
+
+        <section class="control-card" id="history-panel">
+          <div class="section-title"><h2>解題紀錄</h2><span id="step-count" class="mono"></span></div>
+          <div class="button-row history-actions">
+            <button type="button" data-action="undo" id="undo">復原</button>
+            <button type="button" data-action="redo" id="redo">重做</button>
+            <button type="button" data-action="checkpoint">標記大步 <kbd>M</kbd></button>
+            <button type="button" data-action="review" class="soft">覆盤</button>
+          </div>
+          <div class="checkpoint-list" id="solve-checkpoints" hidden></div>
+        </section>
+
+        <section class="control-card" id="editor-panel" hidden>
+          <h2>題目字串</h2>
+          <p class="hint">選擇格子輸入給定數字。按下開始解題後，會建立獨立的紀錄。</p>
+          <output id="draft-string" class="puzzle-string"></output>
+          <div class="button-row">
+            <button type="button" data-action="start" class="primary">開始解題</button>
+            <button type="button" data-action="cancel-editor">取消編輯</button>
+          </div>
+        </section>
+
+        <section class="control-card" id="review-panel" hidden>
+          <div class="section-title"><h2>覆盤</h2><button type="button" data-action="leave-review">返回解題</button></div>
+          <label class="field"><span>解題路徑</span><select id="review-path"></select></label>
+          <div class="review-count"><strong id="review-position"></strong><span id="review-checkpoint"></span></div>
+          <input type="range" id="timeline" min="0" max="0" step="1" value="0" aria-label="覆盤時間軸">
+          <div id="timeline-points" class="timeline-points" aria-label="大步刻度"></div>
+          <div class="review-nav">
+            <button type="button" data-nav="first">初始</button>
+            <button type="button" data-nav="prev-point">上一大步</button>
+            <button type="button" data-nav="prev">上一步</button>
+            <button type="button" data-nav="next">下一步</button>
+            <button type="button" data-nav="next-point">下一大步</button>
+            <button type="button" data-nav="last">最後</button>
+          </div>
+          <div id="review-details"></div>
+          <details id="review-notes" hidden>
+            <summary>編輯大步筆記</summary>
+            <div id="review-note-list" class="checkpoint-list"></div>
+          </details>
+          <button type="button" data-action="audit" class="quiet">查看操作日誌</button>
+        </section>
+      </aside>
+    </div>
+  </main>
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <form id="dialog-form">
+      <div class="dialog-heading"><h2 id="dialog-title"></h2>
+        <button type="button" data-action="close-dialog" class="quiet" aria-label="關閉對話框">關閉</button>
+      </div>
+      <div id="dialog-body"></div>
+      <div id="dialog-error" class="notice error" role="alert" hidden></div>
+      <div id="dialog-actions" class="button-row dialog-actions"></div>
+    </form>
+  </dialog>
+</body>
+</html>
