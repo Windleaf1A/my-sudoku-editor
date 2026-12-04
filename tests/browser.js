@@ -170,6 +170,9 @@ async function exerciseSelection() {
   click(cell(0));
   click(digit(7));
   assert(pressed(cell(0)), "點數字面板保留選取");
+  click(cell(80));
+  click(digit(3));
+  click(cell(0));
   const before = stepCount();
   const selected = () => [...doc().querySelectorAll("#board [aria-pressed='true']")].map(node => Number(node.dataset.cell));
   click("#board-meta");
@@ -180,6 +183,16 @@ async function exerciseSelection() {
   assert(pressed(digit(7)), "可在無選取時高亮");
   click("#board-meta");
   assert(!pressed(digit(7)), "無選取時點棋盤外仍清除高亮");
+
+  const cmdClick = i => get(cell(i)).dispatchEvent(new frame.contentWindow.MouseEvent("click", { bubbles: true, metaKey: true }));
+  click(cell(0));
+  cmdClick(80);
+  cmdClick(0);
+  eq(selected(), [80], "Cmd 點選取消個別格子的選取");
+  assert(pressed(digit(3)), "Cmd 取消另一個大數字的選取時維持原高亮");
+  click(action("unselect"));
+  eq(selected(), [], "取消選取按鈕清除選取");
+  assert(pressed(digit(3)), "取消選取按鈕保留高亮");
 
   click(cell(0));
   get(cell(15)).dispatchEvent(new frame.contentWindow.MouseEvent("click", { bubbles: true, shiftKey: true }));
@@ -204,9 +217,10 @@ async function exerciseSelection() {
   click("#dialog-title");
   eq(selected(), [10, 11, 12, 21], "操作對話框時保留選取");
   click(`#dialog ${action("close-dialog")}`);
-  get(".board-frame").dispatchEvent(new frame.contentWindow.PointerEvent("click", {
+  const tapOutside = () => get(".board-frame").dispatchEvent(new frame.contentWindow.PointerEvent("click", {
     bubbles: true, isPrimary: true, pointerType: "touch", detail: 1,
   }));
+  tapOutside();
   eq(selected(), [], "觸控棋盤外時取消選取");
   assert(!pressed(digit(7)), "觸控棋盤外時清除高亮");
   dragCells([27, 29, 38], "touch", { clickAfter: false });

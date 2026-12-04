@@ -868,7 +868,7 @@ function clickCell(i, event) {
   const toggle = event.metaKey || event.ctrlKey || view.multi;
   if (isCandidateColor(view, currentTool(modifierKeys(event))) && digit && canEdit()) selectMark(view, i, digit, toggle || event.shiftKey);
   else selectCell(view, i, { add: canEdit() && event.shiftKey, toggle: canEdit() && toggle });
-  if (screen !== "editor") highlightCell(i);
+  if (screen !== "editor" && view.selected.has(i)) highlightCell(i);
 }
 
 function boardPoint(event) {
