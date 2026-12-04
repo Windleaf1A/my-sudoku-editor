@@ -3,7 +3,7 @@ import { DIGITS, COLORS, EXAMPLE, EMPTY_PUZZLE, boardString, candidateText, coor
 import { activePath, audit, boardAt, changeCheckpoint, commit, createClock, createSession, moveCursor, reviewIndex } from "./history.js";
 import { importRecord, openStorage, serializeSession, sessionSummary } from "./storage.js";
 import { detectFormat, encodeSdn } from "./sdn.js";
-import { $, button, clearSelection, dateString, digitFromKey, effectiveTool, element, initBoard, isCandidateColor, moveIndex, normalDigitIntent,
+import { $, button, cellsAlongSegment, clearSelection, dateString, digitFromKey, effectiveTool, element, initBoard, isCandidateColor, moveIndex, normalDigitIntent,
   OUTLINES, pressed, renderBoard, selectAll, selectCell, selectMark, timeString, viewFor } from "./view.js";
 
 const cells = initBoard();
@@ -179,8 +179,8 @@ function pickDigit(digit, tool = currentTool()) {
   }
   if (tool === "corner" && view.display === "grid") return;
   if (tool === "color") {
-    if (isCandidateColor(view, tool) && view.anchor !== null && board()[view.anchor].candidates.includes(digit)) {
-      selectMark(view, view.anchor, digit, view.multi);
+    if (isCandidateColor(view, tool) && view.focus !== null && board()[view.focus].candidates.includes(digit)) {
+      selectMark(view, view.focus, digit, view.multi);
     }
     return;
   }
@@ -379,7 +379,7 @@ function renderTools(currentBoard) {
   for (const node of colorTargetButtons) pressed(node, node.dataset.colorTarget === view.colorTarget);
   for (const node of digitButtons) {
     pressed(node, view.highlight === Number(node.dataset.digit));
-    node.disabled = coloring && (view.anchor === null || !currentBoard[view.anchor].candidates.includes(Number(node.dataset.digit)));
+    node.disabled = coloring && (view.focus === null || !currentBoard[view.focus].candidates.includes(Number(node.dataset.digit)));
   }
   for (const node of paletteButtons) {
     const { color } = node.dataset;
@@ -771,6 +771,8 @@ function openSettings() {
     ["1–9", "使用目前工具"], ["方向鍵", "移動格子（在邊界環繞）或切換覆盤小步"],
     ["N / K / C / G", "大數字、角落、中央候選、染色"],
     ["Shift + 數字", "暫用角落。九宮格模式停用角落"],
+    ["Shift + 點選或方向鍵", "加選點到或移到的格子"],
+    ["Ctrl / Cmd + 點選或拖曳", "切換個別格子的選取"],
     ["Ctrl / Cmd + 數字", "暫用中央候選。瀏覽器可能保留此快捷鍵，可改按數字面板"],
     ["V / A / M", "切換顯示、補候選、標記大步"], ["L", "展開或收合解題過程"], ["Ctrl / Cmd + A", "全選棋盤"],
     ["Ctrl / Cmd + Z", "復原"], ["Ctrl / Cmd + Shift + Z", "重做"],
@@ -865,8 +867,16 @@ function clickCell(i, event) {
   const digit = Number(event.target.closest("[data-candidate]")?.dataset.candidate);
   const toggle = event.metaKey || event.ctrlKey || view.multi;
   if (isCandidateColor(view, currentTool(modifierKeys(event))) && digit && canEdit()) selectMark(view, i, digit, toggle || event.shiftKey);
-  else selectCell(view, i, canEdit() && event.shiftKey, canEdit() && toggle);
+  else selectCell(view, i, { add: canEdit() && event.shiftKey, toggle: canEdit() && toggle });
   if (screen !== "editor") highlightCell(i);
+}
+
+function boardPoint(event) {
+  const rect = boardNode.getBoundingClientRect();
+  return {
+    x: (event.clientX - rect.left - boardNode.clientLeft) * 9 / boardNode.clientWidth,
+    y: (event.clientY - rect.top - boardNode.clientTop) * 9 / boardNode.clientHeight,
+  };
 }
 
 document.addEventListener("pointerdown", event => {
@@ -878,23 +888,30 @@ document.addEventListener("pointerdown", event => {
   if (!cell || (event.pointerType === "touch" && !view.multi) ||
       isCandidateColor(view, currentTool(modifierKeys(event)))) return;
   const start = Number(cell.dataset.cell);
-  boardDrag = { id: event.pointerId, start, end: start, x: event.clientX, y: event.clientY, active: false };
+  boardDrag = {
+    id: event.pointerId, start, x: event.clientX, y: event.clientY, point: boardPoint(event),
+    toggle: event.ctrlKey || event.metaKey, visited: new Set(), active: false,
+  };
 });
 
 document.addEventListener("pointermove", event => {
   const drag = boardDrag;
   if (drag?.id !== event.pointerId || dialog.open || !canEdit()) return;
   if (!drag.active && Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 4) return;
-  const rect = boardNode.getBoundingClientRect();
-  const axis = (position, start, size) => Math.min(8, Math.max(0, Math.floor((position - start) * 9 / size)));
-  const r = axis(event.clientY, rect.top + boardNode.clientTop, boardNode.clientHeight);
-  const c = axis(event.clientX, rect.left + boardNode.clientLeft, boardNode.clientWidth);
-  const end = r * 9 + c;
-  if (end === drag.end) return;
-  if (!drag.active) selectCell(view, drag.start);
-  drag.active = true;
-  drag.end = end;
-  selectCell(view, end, true);
+  const point = boardPoint(event);
+  const crossed = cellsAlongSegment(drag.point, point).filter(i => !drag.visited.has(i));
+  drag.point = point;
+  if (!crossed.length || (!drag.active && crossed.every(i => i === drag.start))) return;
+  if (!drag.active) {
+    if (drag.toggle) view.allSelected = false;
+    else clearSelection(view);
+    if (!crossed.includes(drag.start)) crossed.unshift(drag.start);
+    drag.active = true;
+  }
+  for (const i of crossed) {
+    selectCell(view, i, { add: !drag.toggle, toggle: drag.toggle });
+    drag.visited.add(i);
+  }
   render();
 });
 
@@ -902,7 +919,7 @@ document.addEventListener("pointerup", event => {
   if (boardDrag?.id !== event.pointerId) return;
   if (boardDrag.active) {
     skipDragClick = true;
-    if (!dialog.open && canEdit()) cells[boardDrag.end].focus({ preventScroll: true });
+    if (!dialog.open && canEdit() && view.focus !== null) cells[view.focus].focus({ preventScroll: true });
   }
   boardDrag = undefined;
 });
@@ -921,9 +938,10 @@ document.addEventListener("click", event => {
   if (!(target instanceof Element)) return;
   const node = target.closest("button");
   if (!node) {
-    if (dialog.open || !view.selected.size ||
+    if (dialog.open || (!view.selected.size && view.highlight === null) ||
         target.closest("#board, a, input, textarea, select, label, summary, [contenteditable], [role='button']")) return;
     clearSelection(view);
+    view.highlight = null;
     render();
     return;
   }
@@ -1008,9 +1026,9 @@ function handleShortcut(event) {
       review.index = reviewIndex(displayedPath(), review.index,
         event.shiftKey && key.startsWith("Arrow") ? direction + "-point" : direction);
     } else if (key.startsWith("Arrow")) {
-      const from = view.focus ?? view.anchor;
+      const from = view.focus;
       const target = from === null ? 0 : moveIndex(from, key);
-      selectCell(view, target, canEdit() && event.shiftKey);
+      selectCell(view, target, { add: canEdit() && event.shiftKey });
       cells[target].focus();
       if (screen !== "editor") highlightCell(target);
     } else return false;

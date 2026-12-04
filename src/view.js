@@ -45,6 +45,34 @@ export function moveIndex(i, key) {
   return r * 9 + c;
 }
 
+export function cellsAlongSegment(from, to) {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const stops = [0, 1];
+  for (const [start, distance] of [[from.x, dx], [from.y, dy]]) {
+    if (!distance) continue;
+    for (let edge = 0; edge <= 9; edge++) {
+      const t = (edge - start) / distance;
+      if (t > 0 && t < 1) stops.push(t);
+    }
+  }
+  stops.sort((a, b) => a - b);
+
+  const cells = new Set();
+  const addAt = t => {
+    const row = Math.floor(from.y + t * dy);
+    const col = Math.floor(from.x + t * dx);
+    if (row >= 0 && row < 9 && col >= 0 && col < 9) cells.add(row * 9 + col);
+  };
+  // Each interval between grid lines lies in one cell. A corner hit has no interval.
+  addAt(0);
+  for (let i = 1; i < stops.length; i++) {
+    if (stops[i] - stops[i - 1] > 1e-10) addAt((stops[i - 1] + stops[i]) / 2);
+  }
+  addAt(1);
+  return [...cells];
+}
+
 export const OUTLINES = ["none", "merged"];
 
 // Edge sides of each cell that border a cell outside its highlight group.
@@ -68,7 +96,6 @@ export function viewFor(display = "notes", tool = "normal") {
     tool: TOOLS.includes(tool) && !(display === "grid" && tool === "corner") ? tool : "normal",
     selected: new Set(),
     marks: new Map(),
-    anchor: null,
     focus: null,
     allSelected: false,
     multi: false,
@@ -83,7 +110,6 @@ const markKey = (i, digit) => `${i}:${digit}`;
 export function clearSelection(view) {
   view.selected.clear();
   view.marks.clear();
-  view.anchor = null;
   view.focus = null;
   view.allSelected = false;
 }
@@ -92,35 +118,20 @@ export function selectAll(view) {
   view.selected = new Set(INDICES);
   view.marks.clear();
   view.allSelected = true;
-  view.anchor ??= 0;
-  view.focus ??= view.anchor;
+  view.focus ??= 0;
 }
 
-export function selectCell(view, i, extend = false, toggle = false) {
-  if (view.allSelected) {
-    clearSelection(view);
-    extend = false;
-  }
+export function selectCell(view, i, { add = false, toggle = false } = {}) {
+  if (view.allSelected) clearSelection(view);
   view.marks.clear();
-  view.focus = i;
-  if (extend && view.anchor !== null) {
-    const startRow = Math.min(Math.floor(view.anchor / 9), Math.floor(i / 9));
-    const endRow = Math.max(Math.floor(view.anchor / 9), Math.floor(i / 9));
-    const startCol = Math.min(view.anchor % 9, i % 9);
-    const endCol = Math.max(view.anchor % 9, i % 9);
-    view.selected.clear();
-    for (let r = startRow; r <= endRow; r++) {
-      for (let c = startCol; c <= endCol; c++) view.selected.add(r * 9 + c);
-    }
-  } else if (toggle && view.selected.has(i)) {
+  if (!add && toggle && view.selected.has(i)) {
     view.selected.delete(i);
-    view.anchor = view.selected.values().next().value ?? null;
-    view.focus = view.anchor;
-  } else {
-    if (!toggle) view.selected.clear();
-    view.selected.add(i);
-    view.anchor = i;
+    view.focus = view.selected.values().next().value ?? null;
+    return;
   }
+  if (!add && !toggle) view.selected.clear();
+  view.selected.add(i);
+  view.focus = i;
 }
 
 export function selectMark(view, i, digit, multiple = false) {
@@ -130,7 +141,6 @@ export function selectMark(view, i, digit, multiple = false) {
   if (view.marks.has(key)) view.marks.delete(key);
   else view.marks.set(key, { i, digit });
   view.selected = new Set([...view.marks.values()].map(mark => mark.i));
-  view.anchor = i;
   view.focus = i;
 }
 
@@ -203,7 +213,7 @@ export function highlightGroups(board, view) {
 }
 
 export function renderBoard(cells, board, view, conflicts, tool, outline = "none") {
-  const focusIndex = view.focus ?? view.anchor ?? 0;
+  const focusIndex = view.focus ?? 0;
   const groups = highlightGroups(board, view);
   const edges = outline === "merged" ? highlightEdges(groups) : null;
   for (const [i, cell] of board.entries()) {

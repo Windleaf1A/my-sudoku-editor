@@ -5,7 +5,7 @@ import { activePath, audit, boardAt, changeCheckpoint, commit, createClock, crea
   SCHEMA_VERSION } from "../src/history.js";
 import { deserializeSession, importRecord, importSession, serializeSession } from "../src/storage.js";
 import { canonicalize, crc32, decodeSdn, detectFormat, encodeSdn, encodeSdnText, SDN_LIMITS } from "../src/sdn.js";
-import { digitFromKey, effectiveTool, fillColors, highlightEdges, highlightGroups, moveIndex, normalDigitIntent, selectAll,
+import { cellsAlongSegment, digitFromKey, effectiveTool, fillColors, highlightEdges, highlightGroups, moveIndex, normalDigitIntent, selectAll,
   selectCell, viewFor } from "../src/view.js";
 import { completedFixture, longSolve, SOLVED, START, withBranches } from "./fixtures.js";
 
@@ -318,9 +318,28 @@ test("arrow keys wrap within the same row and column", () => {
   assert.equal(moveIndex(at(5, 5), "ArrowRight"), at(5, 6));
   const view = viewFor();
   selectCell(view, at(1, 5));
-  selectCell(view, moveIndex(view.focus, "ArrowUp"), true);
+  selectCell(view, moveIndex(view.focus, "ArrowUp"), { add: true });
   assert.equal(view.focus, at(9, 5));
-  assert.equal(view.selected.size, 9, "Shift+Up from row 1 extends across the wrap to the whole column");
+  assert.deepEqual([...view.selected], [at(1, 5), at(9, 5)], "Shift+Up adds the wrapped destination");
+});
+
+test("drag segments select only crossed cells, including when the pointer skips cells", () => {
+  const segment = (x1, y1, x2, y2) => cellsAlongSegment({ x: x1, y: y1 }, { x: x2, y: y2 });
+  assert.deepEqual(segment(1.5, 1.5, 3.5, 2.5), [10, 11, 20, 21]);
+  assert.deepEqual(segment(3.5, 2.5, 1.5, 1.5), [21, 20, 11, 10]);
+  assert.deepEqual(segment(0.5, 0.5, 2.5, 2.5), [0, 10, 20]);
+  assert.deepEqual(segment(-2, 1.5, 1.5, 1.5), [9, 10]);
+  assert.deepEqual(segment(-2, -0.5, 1.5, -0.5), []);
+});
+
+test("additive and toggle selection preserve scattered cells", () => {
+  const view = viewFor();
+  selectCell(view, 0);
+  selectCell(view, 15, { add: true });
+  selectCell(view, 16, { add: true });
+  assert.deepEqual([...view.selected], [0, 15, 16]);
+  selectCell(view, 15, { toggle: true });
+  assert.deepEqual([...view.selected], [0, 16]);
 });
 
 test("highlight groups use fills; merged outline skips edges between neighbours", () => {

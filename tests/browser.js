@@ -145,7 +145,7 @@ async function editCheckpoint(title, description) {
   await Promise.resolve();
 }
 
-function dragCells(from, to, pointerType, clickAfter = true) {
+function dragCells(path, pointerType, { clickAfter = true, ctrlKey = false, metaKey = false } = {}) {
   const win = frame.contentWindow;
   function send(type, i) {
     const node = get(cell(i));
@@ -153,11 +153,13 @@ function dragCells(from, to, pointerType, clickAfter = true) {
     node.dispatchEvent(new win.PointerEvent(type, {
       bubbles: true, pointerId: 19, pointerType, isPrimary: true,
       clientX: rect.x + rect.width / 2, clientY: rect.y + rect.height / 2,
-      detail: type === "click" ? 1 : 0,
+      detail: type === "click" ? 1 : 0, ctrlKey, metaKey,
     }));
   }
+  const [from, ...moves] = path;
+  const to = moves.at(-1);
   send("pointerdown", from);
-  send("pointermove", to);
+  for (const i of moves) send("pointermove", i);
   send("pointerup", to);
   if (clickAfter) send("click", to);
 }
@@ -172,30 +174,46 @@ async function exerciseSelection() {
   const selected = () => [...doc().querySelectorAll("#board [aria-pressed='true']")].map(node => Number(node.dataset.cell));
   click("#board-meta");
   eq(selected(), [], "點棋盤外取消選取");
-  assert(pressed(digit(7)), "取消選取保留高亮");
+  assert(!pressed(digit(7)), "點棋盤外清除數字高亮");
   eq(stepCount(), before, "取消選取不新增歷史");
+  click(digit(7));
+  assert(pressed(digit(7)), "可在無選取時高亮");
+  click("#board-meta");
+  assert(!pressed(digit(7)), "無選取時點棋盤外仍清除高亮");
 
-  dragCells(10, 21, "mouse");
-  eq(selected(), [10, 11, 12, 19, 20, 21], "滑鼠拖曳框選矩形");
-  eq(stepCount(), before, "框選不新增歷史");
+  click(cell(0));
+  get(cell(15)).dispatchEvent(new frame.contentWindow.MouseEvent("click", { bubbles: true, shiftKey: true }));
+  eq(selected(), [0, 15], "Shift 點選只加選目標格");
+  key("ArrowRight", "ArrowRight", { shiftKey: true });
+  eq(selected(), [0, 15, 16], "Shift 方向鍵只加入移到的格子");
+  key("Shift", "ShiftLeft", {}, "keyup");
+
+  dragCells([10, 12, 21], "mouse");
+  eq(selected(), [10, 11, 12, 21], "滑鼠拖曳沿折線加選格子");
+  dragCells([11, 14, 11], "mouse", { metaKey: true });
+  eq(selected(), [10, 13, 14, 21], "Cmd 拖曳切換路徑內的格子，每個格子只切換一次");
+  dragCells([14, 11], "mouse", { ctrlKey: true });
+  eq(selected(), [10, 11, 12, 21], "Ctrl 拖曳也可切換路徑內的格子");
+  eq(stepCount(), before, "拖曳加選不新增歷史");
   click(tool("center"));
   click(digit(4));
-  for (const i of selected()) assert(hasLabel(i, "候選 4"), "數字面板可對框選範圍操作");
-  assert(!hasLabel(13, "候選 4"), "矩形外的格子維持原狀");
+  for (const i of selected()) assert(hasLabel(i, "候選 4"), "數字面板可對所選格子操作");
+  assert(!hasLabel(19, "候選 4"), "未經過的格子維持原狀");
 
   click(action("exports"));
   click("#dialog-title");
-  eq(selected(), [10, 11, 12, 19, 20, 21], "操作對話框時保留選取");
+  eq(selected(), [10, 11, 12, 21], "操作對話框時保留選取");
   click(`#dialog ${action("close-dialog")}`);
   get(".board-frame").dispatchEvent(new frame.contentWindow.PointerEvent("click", {
     bubbles: true, isPrimary: true, pointerType: "touch", detail: 1,
   }));
   eq(selected(), [], "觸控棋盤外時取消選取");
-  dragCells(27, 37, "touch", false);
+  assert(!pressed(digit(7)), "觸控棋盤外時清除高亮");
+  dragCells([27, 29, 38], "touch", { clickAfter: false });
   eq(selected(), [], "未啟用多選時可在手機上滑動");
   click(action("multi"));
-  dragCells(27, 37, "touch");
-  eq(selected(), [27, 28, 36, 37], "觸控多選時拖曳框選矩形");
+  dragCells([27, 29, 38], "touch");
+  eq(selected(), [27, 28, 29, 38], "觸控多選時沿拖曳路徑選取");
 }
 
 async function exerciseCandidateFill() {
@@ -487,7 +505,7 @@ async function runTests() {
   const lines = [];
   for (const [name, test] of [
     ["空白 IndexedDB 完整往返｜逐路徑、逐盤面與逐步比較", exerciseEmptyDatabase],
-    ["滑鼠與觸控｜拖曳框選與點空白取消選取", exerciseSelection],
+    ["滑鼠與觸控｜沿路徑選取、Shift 加選與點空白清除高亮", exerciseSelection],
     ["補齊未填候選｜中央空白、角落筆記、復原與快捷鍵", exerciseCandidateFill],
     ["手機寬度互動｜輸入、染色、高亮、方向鍵、大步、預覽與 SDN 匯入匯出", exerciseInterface],
   ]) {
