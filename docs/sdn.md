@@ -44,6 +44,7 @@ SDN（Sudoku Delta Notation）把一整個解題 session 存成一段短字串�
 | `dm` | 候選顯示：`n` 角落＋中央、`g` 九宮格 |
 | `tl` | 目前工具：`normal`、`corner`、`center`、`color` |
 | `x` | 匯出時間 |
+| `name` | 選填的題目名稱，以 `encodeURIComponent` 編碼。留空時可省略這個鍵 |
 
 未知的標頭鍵會略過並提示。
 

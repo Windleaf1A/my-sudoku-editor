@@ -1,6 +1,7 @@
 import { DIGITS, COLORS, COLOR_IDS, EXAMPLE, EMPTY_PUZZLE, boardString, candidateText, coordinate, findConflicts,
-  initialBoard, parsePuzzle } from "./board.js";
-import { activePath, audit, boardAt, changeCheckpoint, commit, createClock, createSession, moveCursor, reviewIndex } from "./history.js";
+  initialBoard, parsePuzzle, transact } from "./board.js";
+import { activePath, audit, boardAt, changeCheckpoint, commit, createClock, createSession, moveCursor, parsePuzzleName,
+  PUZZLE_NAME_LIMIT, reviewIndex } from "./history.js";
 import { importRecord, openStorage, serializeSession, sessionSummary } from "./storage.js";
 import { detectFormat, encodeSdn } from "./sdn.js";
 import { $, button, cellsAlongSegment, clearSelection, dateString, digitFromKey, effectiveTool, element, initBoard, isCandidateColor, moveIndex, normalDigitIntent,
@@ -57,7 +58,9 @@ const fieldLabels = {
 };
 const elapsed = () => clock.elapsed(session.elapsedMs);
 const displayedPath = () => session.paths.find(path => path.id === review.pathId);
-const canEdit = () => screen === "solve" && !session.completedAt;
+const canSolve = () => screen === "solve" && !session.completedAt;
+const isReviewEditing = () => screen === "review" && Boolean(review?.draft);
+const canEdit = () => canSolve() || isReviewEditing();
 const currentTool = (keys = modifiers) => canEdit() ? effectiveTool(view.tool, keys) : "normal";
 const modifierKeys = event => ({ shift: event.shiftKey, center: event.ctrlKey || event.metaKey });
 const highlightToggle = digit => { view.highlight = digit === view.highlight ? null : digit; };
@@ -65,8 +68,12 @@ function highlightCell(i) {
   const { value } = board()[i];
   if (value !== null) view.highlight = value;
 }
-const board = () => screen === "editor" ? draft : screen === "review"
-  ? boardAt(session, displayedPath(), review.index) : boardAt(session);
+function board() {
+  if (screen === "editor") return draft;
+  if (isReviewEditing()) return review.draft.boards[review.draft.cursor];
+  if (screen === "review") return boardAt(session, displayedPath(), review.index);
+  return boardAt(session);
+}
 const displayButtons = [...document.querySelectorAll("[data-display]")];
 const toolButtons = [...document.querySelectorAll("[data-tool]")];
 const colorTargetButtons = [...document.querySelectorAll("[data-color-target]")];
@@ -134,6 +141,7 @@ function enterSession(item, nextScreen = "solve") {
   session = item;
   sessions.set(item.id, item);
   screen = nextScreen;
+  review = undefined;
   solveView = viewFor(item.settings.display, item.settings.tool);
   modifiers = {};
   view = solveView;
@@ -149,14 +157,24 @@ function enterSession(item, nextScreen = "solve") {
   render();
 }
 
-function newSession(puzzle) {
-  const item = createSession(puzzle, { ...session?.settings, tool: "normal" });
+function newSession(puzzle, name = "") {
+  const item = createSession(puzzle, { ...session?.settings, tool: "normal" }, undefined, name);
   item.autoPaused = !item.completedAt;
   enterSession(item);
 }
 
 function apply(action) {
-  if (!canEdit() || !commit(session, action, stamp())) return false;
+  if (!canEdit()) return false;
+  if (isReviewEditing()) {
+    const { board: next, changes } = transact(board(), action, session.settings.autoEliminate);
+    if (!changes.length) return false;
+    const attempt = review.draft;
+    attempt.boards.length = attempt.cursor + 1;
+    attempt.boards.push(next);
+    attempt.cursor++;
+    return true;
+  }
+  if (!commit(session, action, stamp())) return false;
   if (session.completedAt) clock.reset();
   save();
   return true;
@@ -237,16 +255,18 @@ function changeTool(tool) {
   if (!canEdit() || (tool === "corner" && view.display === "grid")) return;
   if (tool !== "color") view.marks.clear();
   view.tool = tool;
-  if (session.settings.tool !== tool) {
+  if (canSolve() && session.settings.tool !== tool) {
     session.settings.tool = tool;
     save();
   }
 }
 
-function enterEditor(puzzle) {
+function enterEditor(puzzle, name = "") {
   if (screen === "solve") pause("editor", true);
   screen = "editor";
+  review = undefined;
   draft = initialBoard(puzzle);
+  $("draft-name").value = name;
   view = viewFor();
   selectCell(view, 0);
 }
@@ -277,8 +297,25 @@ function enterReview(index = activePath(session).cursor) {
 
 function leaveReview() {
   screen = "solve";
+  review = undefined;
   view = solveView;
   if (session.autoPaused) resume("return");
+}
+
+function toggleReviewEditing() {
+  if (screen !== "review") return;
+  if (review.draft) {
+    view = review.draft.returnView;
+    delete review.draft;
+  } else {
+    const returnView = view;
+    review.draft = { boards: [board()], cursor: 0, returnView };
+    view = viewFor(returnView.display);
+    if (returnView.selected.has(returnView.focus)) selectCell(view, returnView.focus);
+    view.highlight = returnView.highlight;
+  }
+  modifiers = {};
+  boardDrag = undefined;
 }
 
 function checkpoints(path) {
@@ -367,12 +404,13 @@ function renderTools(currentBoard) {
   const candidateColor = isCandidateColor(view, tool);
   boardNode.classList.toggle("touch-multiselect", edit && view.multi && !candidateColor);
   $("display-panel").hidden = screen === "editor";
-  $("solve-panel").querySelector("h2").textContent = edit ? "解題工具" : screen === "editor" ? "輸入給定數字" : "盤面檢視";
+  $("solve-panel").querySelector("h2").textContent = isReviewEditing() ? "暫編工具"
+    : edit ? "解題工具" : screen === "editor" ? "輸入給定數字" : "盤面檢視";
   $("solve-panel").querySelector(".tools").hidden = !edit;
   $("editor-panel").hidden = screen !== "editor";
   $("cancel-editor").hidden = !sessions.has(session.id);
   $("assist-panel").hidden = !edit;
-  $("history-panel").hidden = !edit;
+  $("history-panel").hidden = !canSolve();
   $("review-panel").hidden = screen !== "review";
   $("color-panel").hidden = !coloring;
   $("color-targets").hidden = view.display === "notes";
@@ -437,6 +475,23 @@ function renderReview() {
   const checkpoint = [...path.checkpoints].reverse().find(point => point.historyIndex <= index);
   $("review-position").textContent = `小步 ${index} / ${count}`;
   $("review-checkpoint").textContent = checkpoint ? `大步 ${checkpoint.historyIndex} · ${checkpoint.title || "未命名"}` : "";
+  $("review-checkpoint-label").textContent = checkpoint?.historyIndex === index ? "編輯大步" : "新增大步";
+  $("review-notes").hidden = !path.checkpoints.length;
+  const noteKey = JSON.stringify([path.id, path.checkpoints]);
+  if (reviewNoteKey !== noteKey) {
+    $("review-note-list").replaceChildren(...checkpoints(path));
+    reviewNoteKey = noteKey;
+  }
+  const attempt = review.draft;
+  $("review-edit").textContent = attempt ? "結束暫編" : "暫時編輯";
+  $("review-edit").setAttribute("aria-expanded", String(Boolean(attempt)));
+  $("review-scratch").hidden = !attempt;
+  $("review-navigation").hidden = Boolean(attempt);
+  if (attempt) {
+    $("review-undo").disabled = attempt.cursor === 0;
+    $("review-redo").disabled = attempt.cursor === attempt.boards.length - 1;
+    return;
+  }
   const pathSelect = $("review-path");
   if (pathSelect.options.length !== session.paths.length || pathSelect.value !== path.id) {
     pathSelect.replaceChildren(...session.paths.map((item, i) => {
@@ -450,13 +505,6 @@ function renderReview() {
   timeline.max = count;
   timeline.value = index;
   timeline.disabled = count === 0;
-  const notes = $("review-notes");
-  notes.hidden = !path.checkpoints.length;
-  const noteKey = JSON.stringify([path.id, path.checkpoints]);
-  if (reviewNoteKey !== noteKey) {
-    $("review-note-list").replaceChildren(...checkpoints(path));
-    reviewNoteKey = noteKey;
-  }
   $("timeline-points").replaceChildren(...checkpoints(path).map(node => {
     node.title = node.textContent;
     node.setAttribute("aria-label", node.textContent);
@@ -490,11 +538,14 @@ function render() {
   const currentBoard = board();
   const conflicts = findConflicts(currentBoard);
   const path = activePath(session);
-  $("heading").textContent = { solve: "解題盤面", editor: "編輯題目", review: "覆盤盤面" }[screen];
+  $("heading").textContent = isReviewEditing() ? "覆盤暫編" : { solve: "解題盤面", editor: "編輯題目", review: "覆盤盤面" }[screen];
+  $("puzzle-identity").hidden = screen === "editor";
+  $("puzzle-name").textContent = session.name || "未命名題目";
+  $("rename-puzzle").textContent = session.name ? "更名" : "命名";
   $("board-meta").textContent = `標準 9 × 9 · ${currentBoard.filter(cell => cell.given !== null).length} 個給定數字`;
   $("timer-panel").hidden = screen !== "solve";
   $("timer-toggle").disabled = Boolean(session.completedAt);
-  $("export-action").hidden = screen === "editor";
+  $("export-action").hidden = screen === "editor" || isReviewEditing();
   renderTimer();
   renderBoard(cells, currentBoard, view, conflicts, currentTool(), outline);
   const complete = screen === "solve" && session.completedAt;
@@ -511,6 +562,7 @@ function render() {
   $("undo").disabled = path.cursor === 0;
   $("redo").disabled = path.cursor === path.steps.length;
   $("step-count").textContent = `${path.cursor} / ${path.steps.length} 小步`;
+  $("solve-checkpoint-label").textContent = path.checkpoints.some(point => point.historyIndex === path.cursor) ? "編輯大步" : "新增大步";
   $("solve-checkpoints").hidden = path.checkpoints.length === 0;
   $("solve-checkpoints").replaceChildren(...checkpoints(path));
   renderLiveHistory(path);
@@ -552,6 +604,15 @@ function submitButton(label, className = "primary") {
   return node;
 }
 
+function puzzleNameInput(value = "") {
+  const input = element("input");
+  input.type = "text";
+  input.id = "puzzle-name-input";
+  input.maxLength = PUZZLE_NAME_LIMIT;
+  input.value = value;
+  return input;
+}
+
 function confirmAction(title, message, label, action) {
   openDialog(title, [element("p", message)], [submitButton(label)], async () => {
     await action();
@@ -590,11 +651,12 @@ function restoreImportTimer() {
   else if (session.autoPaused) resume("return");
 }
 
-function startImportedPuzzle(raw) {
+function startImportedPuzzle(raw, rawName) {
   const puzzle = parsePuzzle(raw);
+  const name = parsePuzzleName(rawName);
   suspendedForImport = false;
   dialog.close();
-  newSession(puzzle);
+  newSession(puzzle, name);
 }
 
 const isImageType = type => type.startsWith("image/");
@@ -616,7 +678,7 @@ async function readClipboardImage() {
   }
 }
 
-function openPuzzleImport(value = "") {
+function openPuzzleImport(value = "", draftName = "") {
   suspendImportTimer();
   const input = element("textarea");
   input.id = "puzzle-input";
@@ -624,10 +686,12 @@ function openPuzzleImport(value = "") {
   input.placeholder = "貼上 81 個數字。用 0 或 . 代表空格。";
   input.spellcheck = false;
   input.setAttribute("autocapitalize", "off");
+  const name = puzzleNameInput(draftName);
   const imageImport = button("從圖片匯入", {}, "soft");
-  imageImport.addEventListener("click", () => openImageImport(input.value));
+  imageImport.addEventListener("click", () => openImageImport(input.value, name.value));
   openDialog("匯入題目", [
     field("81 字元題目字串", input),
+    field("新題名稱（選填）", name),
     imageImport,
     button("帶入示範題", { action: "example" }),
     button("匯入解題過程", { action: "import-session" }, "soft"),
@@ -635,9 +699,9 @@ function openPuzzleImport(value = "") {
   ], [submitButton("開始解題")], () => {
     const format = detectFormat(input.value);
     if (format === "sdn" || format === "sdn-packed" || format === "json") return importText(input.value);
-    startImportedPuzzle(input.value);
+    startImportedPuzzle(input.value, name.value);
   }, restoreImportTimer);
-  onPuzzleImagePaste = image => { if (image) openImageImport(input.value, image); };
+  onPuzzleImagePaste = image => { if (image) openImageImport(input.value, name.value, image); };
   input.focus();
 }
 
@@ -691,7 +755,7 @@ function imageProofreading({ cells: readings, preview }, setPuzzle) {
   return review;
 }
 
-function openImageImport(previousText, initialFile) {
+function openImageImport(previousText, draftName, initialFile) {
   const pane = element("div", undefined, "image-import");
   const file = element("input");
   file.type = "file";
@@ -709,8 +773,9 @@ function openImageImport(previousText, initialFile) {
   status.id = "image-import-status";
   status.setAttribute("role", "status");
   const result = element("div");
+  const name = puzzleNameInput(draftName);
   const back = button("返回題目字串", {});
-  back.addEventListener("click", () => openPuzzleImport(previousText));
+  back.addEventListener("click", () => openPuzzleImport(previousText, name.value));
   const start = submitButton("開始解題");
   start.disabled = true;
   let puzzle;
@@ -760,9 +825,9 @@ function openImageImport(previousText, initialFile) {
       if (isCurrent(attempt)) dialogError("瀏覽器無法讀取剪貼簿。請在貼上區按 ⌘V／Ctrl+V，或直接選檔。");
     } finally { pasteButton.disabled = false; }
   });
-  pane.append(field("選擇題目圖片", file), field("貼上題目圖片", pasteTarget), pasteButton, status, result);
+  pane.append(field("選擇題目圖片", file), field("貼上題目圖片", pasteTarget), pasteButton, status, result, field("新題名稱（選填）", name));
   openDialog("從圖片匯入題目", [pane], [back, start], () => {
-    if (puzzle !== undefined) startImportedPuzzle(puzzle);
+    if (puzzle !== undefined) startImportedPuzzle(puzzle, name.value);
   }, restoreImportTimer);
   onPuzzleImagePaste = scanPastedImage;
   pasteTarget.focus({ preventScroll: true });
@@ -865,14 +930,15 @@ function openLibrary() {
     const entry = element("article", undefined, "library-item");
     const date = element("time", dateString(item.startedAt));
     date.dateTime = item.startedAt;
-    const title = `${summary.givens} 個給定數字 · ${item.completedAt ? "完成" : "未完成"}${item.id === session.id ? " · 目前題目" : ""}`;
+    const status = `${summary.givens} 個給定數字 · ${item.completedAt ? "完成" : "未完成"}${item.id === session.id ? " · 目前題目" : ""}`;
     const actions = element("div", undefined, "button-row");
     actions.append(
       button(item.completedAt ? "開啟" : "繼續解題", { sessionId: item.id, library: "solve" }),
       button("覆盤", { sessionId: item.id, library: "review" }),
+      button(item.name ? "更名" : "命名", { sessionId: item.id, library: "rename" }),
       button("刪除", { sessionId: item.id, library: "delete" }, "quiet"),
     );
-    entry.append(element("strong", title), date,
+    entry.append(element("strong", item.name || "未命名題目", "puzzle-name"), element("p", status, "hint"), date,
       element("p", `${timeString(item === session ? elapsed() : item.elapsedMs)} · ${summary.steps} 小步 · ${summary.checkpoints} 大步`, "hint"),
       actions);
     list.append(entry);
@@ -905,6 +971,10 @@ function confirmClearLibrary() {
 
 function pickLibraryItem(id, action) {
   const item = sessions.get(id);
+  if (action === "rename") {
+    openRenamePuzzle(item, true);
+    return;
+  }
   if (action === "delete") {
     confirmAction("刪除解題紀錄", "這筆紀錄的歷史和封存分支會一併移除。", "刪除紀錄", async () => {
       const fallback = [...sessions.values()].find(candidate => candidate.id !== id);
@@ -927,6 +997,30 @@ function pickLibraryItem(id, action) {
   else enterSession(item, action);
 }
 
+function openRenamePuzzle(item = session, fromLibrary = false) {
+  if (!sessions.has(item.id)) return;
+  const name = puzzleNameInput(item.name);
+  const buttons = fromLibrary ? [button("返回題目歷史", { action: "library" })] : [];
+  buttons.push(submitButton("儲存題目名稱"));
+  openDialog("題目名稱", [field("名稱（選填）", name)], buttons, () => {
+    const value = parsePuzzleName(name.value);
+    if (item.name !== value) {
+      item.name = value;
+      save(false, item);
+    }
+    if (fromLibrary) openLibrary();
+    else dialog.close();
+    render();
+  });
+  name.focus();
+  name.select();
+}
+
+function openCurrentCheckpoint() {
+  if (screen === "review") openCheckpoint(review.index, displayedPath());
+  else if (canSolve()) openCheckpoint();
+}
+
 function openCheckpoint(index = activePath(session).cursor, path = activePath(session)) {
   const point = path.checkpoints.find(item => item.historyIndex === index);
   const title = element("input");
@@ -939,9 +1033,11 @@ function openCheckpoint(index = activePath(session).cursor, path = activePath(se
   description.value = point?.description ?? "";
   description.placeholder = "記錄推理過程、鏈的構造或消去結果";
   const actions = [submitButton(point ? "儲存大步" : "新增大步")];
-  if (point) actions.unshift(button("取消大步", { removeCheckpoint: index, pathId: path.id }));
+  if (point) actions.unshift(button("刪除大步", { removeCheckpoint: index, pathId: path.id }, "danger"));
+  const fields = [field("標題（選填）", title), field("內文（選填）", description)];
+  if (isReviewEditing()) fields.push(element("p", `大步會記在第 ${index} 步的原覆盤盤面。`, "hint"));
   openDialog(point ? `編輯第 ${index} 步的大步` : `標記第 ${index} 步為大步`,
-    [field("標題（選填）", title), field("內文（選填）", description)], actions, () => {
+    fields, actions, () => {
       if (changeCheckpoint(session, { title: title.value, description: description.value }, stamp(), undefined, index, path.id)) save();
       dialog.close();
       render();
@@ -973,8 +1069,9 @@ function openSettings() {
     ["Shift + 點選或方向鍵", "加選點到或移到的格子"],
     ["Ctrl / Cmd + 點選或拖曳", "切換個別格子的選取"],
     ["Ctrl / Cmd + 數字", "暫用中央候選。瀏覽器可能保留此快捷鍵，可改按數字面板"],
-    ["V / A / M", "切換顯示、補候選、標記大步"], ["L", "展開或收合解題過程"], ["Ctrl / Cmd + A", "全選棋盤"],
-    ["Ctrl / Cmd + Z", "復原"], ["Ctrl / Cmd + Shift + Z", "重做"],
+    ["V / A", "切換顯示、補候選"], ["M", "新增或編輯目前解題或覆盤步驟的大步"],
+    ["L", "展開或收合解題過程"], ["Ctrl / Cmd + A", "全選棋盤"],
+    ["Ctrl / Cmd + Z", "復原目前解題或暫編的操作"], ["Ctrl / Cmd + Shift + Z", "重做目前解題或暫編的操作"],
     ["Delete / Backspace", "清除目前工具的項目"], ["Escape", "清除高亮或選取"],
     ["Shift + ← / →", "上一大步或下一大步"], ["Home / End", "覆盤初始或最後一步"],
   ];
@@ -1014,7 +1111,11 @@ function openAudit() {
 }
 
 function moveHistory(direction) {
-  if (canEdit() && moveCursor(session, direction, stamp())) save();
+  if (isReviewEditing()) {
+    const attempt = review.draft;
+    const index = attempt.cursor + direction;
+    if (index >= 0 && index < attempt.boards.length) attempt.cursor = index;
+  } else if (canSolve() && moveCursor(session, direction, stamp())) save();
 }
 
 const actions = {
@@ -1028,10 +1129,10 @@ const actions = {
     button("開始示範題", { action: "restart-example" }),
   ]),
   "edit-blank": () => { dialog.close(); enterEditor(EMPTY_PUZZLE); },
-  "edit-givens": () => { dialog.close(); enterEditor(session.puzzle); },
+  "edit-givens": () => { dialog.close(); enterEditor(session.puzzle, session.name); },
   "restart-example": () => { dialog.close(); newSession(EXAMPLE); },
   "cancel-editor": leaveEditor,
-  start: () => newSession(boardString(draft)),
+  start: () => newSession(boardString(draft), $("draft-name").value),
   library: openLibrary,
   settings: openSettings,
   exports: openExports,
@@ -1044,14 +1145,16 @@ const actions = {
   "copy-session-json": exporting(() => copy(exportSessionJson(), " Session JSON")),
   "download-session-json": exporting(() => downloadRecord(exportSessionJson(), "json", "application/json", " Session JSON")),
   "clear-highlight": () => { view.highlight = null; },
-  restart: () => newSession(session.puzzle),
+  restart: () => newSession(session.puzzle, session.name),
+  "rename-puzzle": () => openRenamePuzzle(),
   review: () => enterReview(),
+  "review-edit": toggleReviewEditing,
   "leave-review": leaveReview,
   timer: () => session.timerRunning ? pause("manual") : resume("manual"),
   audit: openAudit,
   undo: () => moveHistory(-1),
   redo: () => moveHistory(1),
-  checkpoint: () => { if (canEdit()) openCheckpoint(); },
+  checkpoint: openCurrentCheckpoint,
   fill: () => apply({ kind: "auto-fill", all: false }),
   "prune-candidates": () => {
     const changed = apply({ kind: "prune-candidates" });
@@ -1159,8 +1262,8 @@ document.addEventListener("click", event => {
     else if (data.digit) pickDigit(Number(data.digit), currentTool(modifierKeys(event)));
     else if (data.color) colorAction("color", data.color);
     else if (data.colorTarget) { view.colorTarget = data.colorTarget; view.marks.clear(); }
-    else if (data.nav) review.index = reviewIndex(displayedPath(), review.index, data.nav);
-    else if (data.jump !== undefined) review.index = Number(data.jump);
+    else if (data.nav && !isReviewEditing()) review.index = reviewIndex(displayedPath(), review.index, data.nav);
+    else if (data.jump !== undefined && !isReviewEditing()) review.index = Number(data.jump);
     else if (data.library) pickLibraryItem(data.sessionId, data.library);
     else if (data.checkpointIndex !== undefined) openCheckpoint(Number(data.checkpointIndex),
       screen === "review" ? displayedPath() : activePath(session));
@@ -1176,10 +1279,12 @@ document.addEventListener("click", event => {
 });
 
 $("timeline").addEventListener("input", event => {
+  if (isReviewEditing()) return;
   review.index = Number(event.target.value);
   render();
 });
 $("review-path").addEventListener("change", event => {
+  if (isReviewEditing()) return;
   review.pathId = event.target.value;
   review.index = review.pathId === session.activePathId ? activePath(session).cursor : displayedPath().steps.length;
   render();
@@ -1236,7 +1341,7 @@ function handleShortcut(event) {
     if (view.highlight !== null) view.highlight = null;
     else clearSelection(view);
   } else if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(key)) {
-    if (screen === "review") {
+    if (screen === "review" && !isReviewEditing()) {
       const direction = { Home: "first", End: "last", ArrowLeft: "prev", ArrowRight: "next" }[key];
       if (!direction) return false;
       review.index = reviewIndex(displayedPath(), review.index,
@@ -1250,7 +1355,7 @@ function handleShortcut(event) {
     } else return false;
   } else if (lower === "v" && screen !== "editor") changeDisplay(view.display === "notes" ? "grid" : "notes");
   else if (lower === "a" && canEdit()) apply({ kind: "auto-fill", all: false });
-  else if (lower === "m" && canEdit()) openCheckpoint();
+  else if (lower === "m" && (canSolve() || screen === "review")) openCurrentCheckpoint();
   else if (lower === "l" && screen === "solve") $("live-history").open = !$("live-history").open;
   else {
     const tool = { n: "normal", k: "corner", c: "center", g: "color" }[lower];

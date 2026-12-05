@@ -176,9 +176,10 @@ async function loadFrame() {
   await until(() => get("#step-count")?.textContent.includes("小步"), "遊戲載入");
 }
 
-async function openPuzzle(value) {
+async function openPuzzle(value, name = "") {
   click(action("import"));
   get("#puzzle-input").value = value;
+  get("#puzzle-name-input").value = name;
   formSubmit();
   await until(() => !get("#dialog").open, "匯入題目");
 }
@@ -547,6 +548,170 @@ async function exerciseClearHistory() {
   } finally { stale.close(); }
 }
 
+async function exerciseReviewEditing() {
+  const storage = await openStorage(indexedDB, testDb);
+  try {
+    const ongoing = await importSession(serializeSession(withBranches()), storage);
+    await loadFrame();
+    click(`#history-panel ${action("review")}`);
+    const win = frame.contentWindow;
+    const path = get("#review-path");
+    path.value = ongoing.paths[0].id;
+    path.dispatchEvent(new win.Event("change", { bubbles: true }));
+    const slider = get("#timeline");
+    slider.value = 8;
+    slider.dispatchEvent(new win.Event("input", { bubbles: true }));
+    const labels = () => [...doc().querySelectorAll("#board [data-cell]")].map(node => node.getAttribute("aria-label"));
+    const original = labels();
+    const saved = async item => (await storage.load()).sessions.find(record => record.id === item.id);
+    const before = await saved(ongoing);
+    const elapsed = text("#elapsed");
+
+    assert(hasLabel(1, "候選 4、7，角落 7"), "封存路徑在暫編前保留原候選");
+    click(cell(0));
+    pressDigit(7);
+    eq(labels(), original, "普通覆盤中的數字還是只操作高亮");
+
+    click("#review-edit");
+    eq(text("#heading"), "覆盤暫編", "可從封存路徑開啟暫編");
+    assert(get("#review-navigation").hidden && get("#history-panel").hidden && get("#export-action").hidden,
+      "暫編不顯示原紀錄的導航、修改和匯出操作");
+    pressDigit(7);
+    assert(hasLabel(0, "填入 7") && hasLabel(1, "候選 4") && !hasLabel(1, "角落"), "暫編填數沿用同儕自動消去");
+    click("#review-undo");
+    eq(labels(), original, "復原暫編可還原整盤");
+    key("z", "KeyZ", { metaKey: true, shiftKey: true });
+    assert(hasLabel(0, "填入 7"), "鍵盤可重做暫編");
+
+    key("ArrowRight", "ArrowRight");
+    assert(pressed(cell(1)), "暫編的方向鍵移動選格");
+    eq(text("#review-position"), "小步 8 / 10", "暫編保留起始的覆盤步驟");
+    click('[data-display="grid"]');
+    click(tool("color"));
+    click('[data-color-target="candidate"]');
+    get(`${cell(1)} [data-candidate="4"]`).click();
+    pressDigit(7);
+    assert(hasLabel(1, "候選 4 染色 粉紅"), "暫編可對個別候選染色");
+    click("#review-undo");
+    click(tool("center"));
+    click(cell(1));
+    pressDigit(3);
+    assert(hasLabel(1, "候選 3、4") && get("#review-redo").disabled, "復原後的新暫編會取代暫編重做");
+    eq(text("#elapsed"), elapsed, "暫編不增加有效時間");
+    eq(await saved(ongoing), before, "暫編期間不改動儲存的歷史、分支、設定或計時");
+
+    click("#review-edit");
+    eq(labels(), original, "結束暫編還原完整覆盤盤面");
+    eq(text("#review-position"), "小步 8 / 10", "結束暫編停在原步驟");
+    eq(path.value, ongoing.paths[0].id, "結束暫編停在原分支");
+    assert(pressed('[data-display="notes"]'), "暫編的顯示切換不影響原覆盤");
+    click('[data-nav="next"]');
+    eq(text("#review-position"), "小步 9 / 10", "可繼續覆盤導航");
+    click(action("leave-review"));
+    assert(!get("#redo").disabled, "暫編不影響原本的重做紀錄");
+
+    const completed = await importSession(serializeSession(completedFixture()), storage);
+    await loadFrame();
+    click(`#completion ${action("review")}`);
+    click("#review-edit");
+    click(cell(1));
+    key("Backspace", "Backspace");
+    assert(hasLabel(1, "給定 3"), "已完成題目的給定數字維持鎖定");
+    click(cell(0));
+    key("Backspace", "Backspace");
+    assert(!hasLabel(0, "填入 5"), "已完成題目可在暫編清除玩家填寫的大數字");
+    click(action("leave-review"));
+    eq(text("#board-status"), "已完成", "直接返回解題也捨棄暫編");
+    assert(hasLabel(0, "填入 5"), "返回解題後還原完成盤面");
+    eq(await saved(completed), completed, "暫編不改動已完成紀錄");
+  } finally { storage.close(); }
+}
+
+async function exerciseCheckpointManagement() {
+  const storage = await openStorage(indexedDB, testDb);
+  try {
+    const ongoing = await importSession(serializeSession(withBranches()), storage);
+    await loadFrame();
+    const previousSteps = stepCount();
+    click(`#history-panel ${action("review")}`);
+    const path = get("#review-path");
+    path.value = ongoing.paths[0].id;
+    const change = type => new frame.contentWindow.Event(type, { bubbles: true });
+    path.dispatchEvent(change("change"));
+    get("#timeline").value = 4;
+    get("#timeline").dispatchEvent(change("input"));
+    const elapsed = text("#elapsed");
+    key("m", "KeyM");
+    assert(text("#dialog-title").includes("第 4 步"), "M 在封存覆盤選中的步驟新增大步");
+    await editCheckpoint("封存註記", "第一行\n第二行");
+    eq(text("#review-checkpoint-label"), "編輯大步", "已有大步的覆盤步驟可再編輯");
+    click("#review-edit");
+    click("#review-checkpoint-action");
+    assert(text("#dialog-body").includes("原覆盤盤面"), "暫編的大步附在原步驟");
+    await editCheckpoint("更改標題", "兩行\n新內文");
+    click("#review-edit");
+    eq(text("#review-checkpoint"), "大步 4 · 更改標題", "結束暫編後仍看得到修改過的大步");
+
+    get("#review-notes").open = true;
+    click('#review-note-list [data-checkpoint-index="1"]');
+    click('#dialog-actions [data-remove-checkpoint="1"]');
+    eq(text("#review-position"), "小步 4 / 10", "刪除舊大步不用切換目前盤面");
+    eq(text("#elapsed"), elapsed, "覆盤管理大步不增加計時");
+    click(action("leave-review"));
+    eq(stepCount(), previousSteps, "管理大步不新增盤面小步");
+    assert(!get("#redo").disabled, "管理封存大步保留原解題重做");
+    const restored = (await storage.load()).sessions.find(item => item.id === ongoing.id);
+    assert(restored.paths[1].checkpoints.some(point => point.historyIndex === 1), "刪除封存大步不會刪掉另一分支的標記");
+    const changed = restored.paths[0].checkpoints.find(point => point.historyIndex === 4);
+    eq(changed.description, "兩行\n新內文", "更新後的大步內文已保存");
+    eq(changed.boardElapsedMs, restored.paths[0].steps[3].elapsedMs, "大步保留原盤面時間");
+
+    const completed = await importSession(serializeSession(completedFixture()), storage);
+    await loadFrame();
+    click(`#completion ${action("review")}`);
+    click("#review-checkpoint-action");
+    await editCheckpoint("完成後補記", "最後一步");
+    const final = (await storage.load()).sessions.find(item => item.id === completed.id);
+    assert(activePath(final).checkpoints.some(point => point.title === "完成後補記"), "完成後也能新增並保存大步");
+    eq(final.completedElapsedMs, completed.completedElapsedMs, "補記不影響完成時間");
+  } finally { storage.close(); }
+}
+
+async function exercisePuzzleNaming() {
+  await loadFrame();
+  await openPuzzle(EXAMPLE, "  十二月題目 🧩  ");
+  eq(text("#puzzle-name"), "十二月題目 🧩", "匯入新題時設定整題名稱");
+  click("#rename-puzzle");
+  get("#puzzle-name-input").value = "本週第一題";
+  formSubmit();
+  await until(() => !get("#dialog").open, "透過盤面更名");
+  eq(text("#puzzle-name"), "本週第一題", "新版名稱顯示在盤面");
+  eq(stepCount(), "0 / 0 小步", "題目名稱不算小步");
+
+  const storage = await openStorage(indexedDB, testDb);
+  try {
+    const original = (await storage.load()).sessions.find(item => item.name === "本週第一題");
+    await openPuzzle(EMPTY_PUZZLE, "第二題");
+    const row = `[data-session-id="${original.id}"]`;
+    click(action("library"));
+    click(`${row}[data-library="rename"]`);
+    get("#puzzle-name-input").value = "題庫 A {第 1 題}";
+    formSubmit();
+    await until(() => text("#dialog-title") === "題目歷史", "更名後回到題目歷史");
+    eq(text("#puzzle-name"), "第二題", "可以更名別筆紀錄而不切換目前題目");
+    click(`${row}[data-library="solve"]`);
+    eq(text("#puzzle-name"), "題庫 A {第 1 題}", "開啟題目保留在歷史中設定的名稱");
+    await storage.load();
+    await loadFrame();
+    eq(text("#puzzle-name"), "題庫 A {第 1 題}", "重新整理保留題目名稱");
+    click("#rename-puzzle");
+    get("#puzzle-name-input").value = "";
+    formSubmit();
+    await until(() => !get("#dialog").open, "可以清空名稱");
+    eq(text("#puzzle-name"), "未命名題目", "清空後以未命名顯示");
+  } finally { storage.close(); }
+}
+
 async function exerciseInterface() {
   await loadFrame();
   assert(doc().documentElement.scrollWidth <= frame.clientWidth + 1, "390px 不出現橫向捲動");
@@ -619,6 +784,12 @@ async function exerciseInterface() {
   const mark = () => get(`${cell(2)} [data-candidate="5"]`);
   const candidateStyle = () => frame.contentWindow.getComputedStyle(mark());
   assert(candidateStyle().backgroundImage.includes("255, 221, 87"), "已有手動染色的候選仍顯示琥珀色高亮");
+  click("#review-edit");
+  click(cell(2));
+  pressDigit(5);
+  assert(hasLabel(2, "填入 5") && text("#elapsed") === paused, "解題中的歷史預覽也能暫編而且繼續暫停計時");
+  click("#review-edit");
+  assert(hasLabel(2, "候選 5 染色 綠"), "結束暫編還原歷史預覽");
   click('[data-nav="next"]');
   assert(hasLabel(2, "候選 5 染色 藍、綠"), "下一小步不跳過染色");
   eq(candidateStyle().backgroundImage.match(/linear-gradient/g)?.length, 2, "高亮保留候選的多色底圖");
@@ -816,6 +987,9 @@ async function runTests() {
     ["刪除不合法候選｜全盤一小步、復原重做與保存", exerciseCandidatePruning],
     ["九色色票｜數字鍵、整格與個別候選染色", exerciseColorShortcuts],
     ["圖片匯入｜JPEG、深色 PNG、空白格、貼上、校對、拒絕錯誤與保存", exerciseImageImport],
+    ["覆盤暫編｜封存分支、復原重做、計時與已完成紀錄", exerciseReviewEditing],
+    ["大步管理｜覆盤新增、在暫編更改、刪除與保存", exerciseCheckpointManagement],
+    ["題目名稱｜匯入新題、盤面更名、題目歷史與重新載入", exercisePuzzleNaming],
     ["手機寬度互動｜輸入、染色、高亮、方向鍵、大步、預覽與 SDN 匯入匯出", exerciseInterface],
     ["刪除全部解題紀錄｜取消、清空、阻擋舊分頁與重新開題", exerciseClearHistory],
   ]) {

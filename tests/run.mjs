@@ -465,6 +465,7 @@ const nearTime = (a, b, message) => near(Date.parse(a), Date.parse(b), 50, messa
 // Compares every path, every board, step times, checkpoints, cursors and the audit trail.
 function assertSameSolve(restored, source) {
   assert.equal(restored.puzzle, source.puzzle);
+  assert.equal(restored.name, source.name);
   assert.equal(restored.startedAt, source.startedAt);
   assert.equal(restored.paths.length, source.paths.length, "branch count");
   assert.equal(source.paths.findIndex(path => path.id === source.activePathId),
@@ -515,6 +516,48 @@ function resign(text, edit) {
   const changed = edit(body);
   return `@SDN1${changed}#${crc32(changed)}@END`;
 }
+
+test("puzzle names round-trip through JSON and SDN and are optional for legacy records", async () => {
+  const name = "十二月 {進階}; A=1 | 100% 🧩";
+  const source = createSession(EXAMPLE, undefined, START, `  ${name}  `);
+  assert.equal(source.name, name);
+  const text = encodeSdnText(source);
+  assert.ok(text.includes(`name=${encodeURIComponent(name)}`));
+  assert.deepEqual(deserializeSession(serializeSession(source)), source);
+  assertSameSolve((await decodeSdn(text)).session, source);
+  assertSameSolve((await decodeSdn(await encodeSdn(source, { packed: true }))).session, source);
+  const legacy = JSON.parse(serializeSession(source));
+  delete legacy.name;
+  assert.equal(deserializeSession(JSON.stringify(legacy)).name, "");
+  const unnamed = await decodeSdn(resign(text, body => body.replace(/;name=[^}]+/, "")));
+  assert.equal(unnamed.session.name, "");
+  await assert.rejects(decodeSdn(resign(text, body => body.replace(/name=[^}]+/, "name=%EF"))), /題目名稱編碼無效/);
+  assert.throws(() => deserializeSession(JSON.stringify({ ...legacy, name: "a\nb" })), /單行/);
+  assert.throws(() => createSession(EXAMPLE, undefined, START, "字".repeat(121)), /最多 120/);
+});
+
+test("checkpoints added away from the current cursor preserve archived and completed histories", async () => {
+  const branched = withBranches();
+  const archived = branched.paths[0];
+  const active = activePath(branched);
+  const before = boardAt(branched);
+  const totalSteps = active.steps.length;
+  const added = "2026-12-04T00:02:00.000Z";
+  assert.ok(changeCheckpoint(branched, cp("回看第三步", "封存路徑"), branched.elapsedMs, added, 3, archived.id));
+  assert.ok(changeCheckpoint(branched, null, branched.elapsedMs, added, 1, archived.id));
+  assert.deepEqual(archived.checkpoints.map(point => point.historyIndex), [3, 10]);
+  assert.ok(active.checkpoints.some(point => point.historyIndex === 1), "deleting inherited note on one branch leaves the other intact");
+  assert.equal(active.steps.length, totalSteps);
+  assert.equal(boardAt(branched), before);
+  assertSameSolve((await decodeSdn(encodeSdnText(branched))).session, branched);
+
+  const completed = completedFixture();
+  const elapsed = completed.completedElapsedMs;
+  assert.ok(changeCheckpoint(completed, cp("完成所用技巧"), completed.elapsedMs, added, 2));
+  assert.equal(completed.completedElapsedMs, elapsed);
+  assert.equal(activePath(completed).checkpoints[1].boardElapsedMs, elapsed);
+  assertSameSolve((await decodeSdn(encodeSdnText(completed))).session, completed);
+});
 
 function allKindsFixture() {
   const session = createSession(EXAMPLE, { display: "grid", autoEliminate: true, tool: "center" }, START);

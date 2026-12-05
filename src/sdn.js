@@ -5,8 +5,8 @@
 // auto-filled candidates, colors dropped with removed candidates) and branches
 // are recomputed by replaying the actions through the same reducer.
 // See docs/sdn.md for the grammar.
-import { COLORS, DIGITS, fieldEqual, parsePuzzle, transact } from "./board.js";
-import { activePath, audit, boardAt, changeCheckpoint, commit, createSession, moveCursor } from "./history.js";
+import { COLORS, DIGITS, fieldEqual, transact } from "./board.js";
+import { activePath, audit, boardAt, changeCheckpoint, commit, createSession, moveCursor, parsePuzzleName } from "./history.js";
 import { TOOLS } from "./view.js";
 
 export const SDN_VERSION = 1;
@@ -300,6 +300,8 @@ export function encodeSdnLines(session, { exportedAt = new Date().toISOString(),
     `tl=${session.settings.tool}`,
     `x=${compactTime(exportedAt)}`,
   ];
+  const name = parsePuzzleName(session.name ?? "");
+  if (name) header.push(`name=${encodeURIComponent(name)}`);
   body.push(`H{${header.join(";")}}`, `P${session.puzzle}`, ...lines);
   const canonical = canonicalize(body.join("\n"));
   const checksum = `#${crc32(canonical)}`;
@@ -629,7 +631,7 @@ export function decodeSdnBody(body) {
   if (puzzleToken?.type !== "puzzle") fail("標頭後必須是題目 P");
   const values = header.values;
   for (const key of Object.keys(values)) {
-    if (!["t", "ae", "rv", "dm", "tl", "x", "app", "id", "pal"].includes(key)) warnings.push(`略過未知的標頭欄位 ${key}`);
+    if (!["t", "ae", "rv", "dm", "tl", "x", "name", "app", "id", "pal"].includes(key)) warnings.push(`略過未知的標頭欄位 ${key}`);
   }
   if (values.pal !== undefined) warnings.push("此版本使用內建色票，略過 pal");
   if (!values.t) fail("標頭缺少開始時間 t");
@@ -643,9 +645,11 @@ export function decodeSdnBody(body) {
   if (!display) fail("標頭 dm 無效");
   const tool = values.tl ?? "normal";
   if (!TOOLS.includes(tool)) fail("標頭 tl 無效");
-  let puzzle;
-  try { puzzle = parsePuzzle(puzzleToken.puzzle); } catch (error) { fail(error.message); }
-  const session = createSession(puzzle, { display, autoEliminate: values.ae !== "0", tool }, startedAt);
+  let session;
+  try {
+    session = createSession(puzzleToken.puzzle, { display, autoEliminate: values.ae !== "0", tool },
+      startedAt, decodeURIComponent(values.name ?? ""));
+  } catch (error) { fail(error instanceof URIError ? "標頭的題目名稱編碼無效" : error.message); }
   const start = Date.parse(startedAt);
   let e = 0;
   let w = 0;

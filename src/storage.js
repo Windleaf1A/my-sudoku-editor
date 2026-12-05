@@ -1,5 +1,5 @@
 import { COLOR_IDS, DIGITS, fieldEqual, initialBoard, isSolved, parsePuzzle } from "./board.js";
-import { activePath, boardAt, newId, SCHEMA_VERSION } from "./history.js";
+import { activePath, boardAt, newId, parsePuzzleName, SCHEMA_VERSION } from "./history.js";
 import { TOOLS } from "./view.js";
 import { decodeSdn, detectFormat } from "./sdn.js";
 
@@ -57,6 +57,7 @@ function validateStep(step, board, elapsedBefore, elapsedTotal) {
 
 function migrateSession(data) {
   if (!isRecord(data)) return data;
+  if (!Object.hasOwn(data, "name")) data.name = "";
   if (isRecord(data.settings)) {
     if (data.settings.tool === "highlight") {
       delete data.settings.selectedCells;
@@ -131,6 +132,7 @@ export function deserializeSession(json) {
   try { data = JSON.parse(json); } catch { throw new Error("檔案不是有效的 JSON。"); }
   data = migrateSession(data);
   requireData(isRecord(data) && data.schemaVersion === SCHEMA_VERSION, "不支援此 schemaVersion");
+  data.name = parsePuzzleName(data.name);
   requireData(isId(data.id) && typeof data.puzzle === "string" && parsePuzzle(data.puzzle) === data.puzzle &&
     isTime(data.startedAt) && isTime(data.updatedAt) && isCount(data.elapsedMs) &&
     typeof data.timerRunning === "boolean" && typeof data.autoPaused === "boolean" &&

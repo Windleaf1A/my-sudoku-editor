@@ -90,6 +90,10 @@ kbd {
 .top-actions { justify-content: end; }
 .workspace { width: min(100%, 75rem); margin: auto; padding: 1.75rem var(--gutter) 2rem; }
 .workspace-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 0.7rem 1rem; margin-bottom: 1.25rem; }
+.workspace-heading > :first-child { min-width: 0; }
+.puzzle-identity { display: flex; align-items: center; gap: 0.25rem; margin-top: 0.2rem; }
+.puzzle-identity button { flex: none; }
+.puzzle-name { overflow-wrap: anywhere; }
 #board-meta { font-size: 0.9rem; margin-top: 0.35rem; }
 .timer {
   display: flex; gap: 0.9rem; align-items: center; padding: 0.5rem 0.65rem 0.5rem 0.85rem;
@@ -227,6 +231,7 @@ button.compact { min-height: 2rem; padding: 0.25rem 0.5rem; font-size: 0.8rem; w
 .field textarea { resize: vertical; min-height: 5.5rem; }
 .puzzle-string { display: block; overflow-wrap: anywhere; font-size: 0.9rem; padding: 0.6rem; border-radius: 0.55rem; background: #f0f4ef; }
 .review-count span { color: var(--muted); font-size: 0.85rem; overflow-wrap: anywhere; }
+.review-controls { display: grid; gap: 0.65rem; }
 #timeline { width: 100%; margin: 0; accent-color: var(--accent); }
 .timeline-points { position: relative; margin-inline: 0.35rem; height: 1rem; }
 .timeline-points:empty { display: none; }

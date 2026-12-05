@@ -29,6 +29,10 @@
     <div class="workspace-heading">
       <div>
         <h1 id="heading">解題盤面</h1>
+        <div class="puzzle-identity" id="puzzle-identity" hidden>
+          <strong class="puzzle-name" id="puzzle-name"></strong>
+          <button type="button" id="rename-puzzle" data-action="rename-puzzle" class="quiet compact" aria-label="設定題目名稱">命名</button>
+        </div>
         <p id="board-meta" class="muted"></p>
       </div>
       <div class="timer" id="timer-panel">
@@ -116,7 +120,7 @@
           <div class="button-row history-actions">
             <button type="button" data-action="undo" id="undo">復原</button>
             <button type="button" data-action="redo" id="redo">重做</button>
-            <button type="button" data-action="checkpoint">標記大步 <kbd>M</kbd></button>
+            <button type="button" data-action="checkpoint"><span id="solve-checkpoint-label">新增大步</span> <kbd>M</kbd></button>
             <button type="button" data-action="review" class="soft">覆盤</button>
           </div>
           <div class="checkpoint-list" id="solve-checkpoints" hidden></div>
@@ -135,6 +139,7 @@
         <section class="control-card" id="editor-panel" hidden>
           <h2>題目字串</h2>
           <p class="hint">選擇格子輸入給定數字。按下開始解題後，會建立獨立的紀錄。</p>
+          <label class="field"><span>新題名稱（選填）</span><input type="text" id="draft-name" maxlength="120"></label>
           <output id="draft-string" class="puzzle-string"></output>
           <div class="button-row">
             <button type="button" data-action="start" class="primary">開始解題</button>
@@ -143,25 +148,40 @@
         </section>
 
         <section class="control-card" id="review-panel" hidden>
-          <div class="section-title"><h2>覆盤</h2><button type="button" data-action="leave-review">返回解題</button></div>
-          <label class="field"><span>解題路徑</span><select id="review-path"></select></label>
+          <div class="section-title"><h2>覆盤</h2><div class="button-row">
+            <button type="button" id="review-edit" data-action="review-edit" class="soft" aria-controls="review-scratch" aria-expanded="false">暫時編輯</button>
+            <button type="button" data-action="leave-review">返回解題</button>
+          </div></div>
           <div class="review-count"><strong id="review-position"></strong><span id="review-checkpoint"></span></div>
-          <input type="range" id="timeline" min="0" max="0" step="1" value="0" aria-label="覆盤時間軸">
-          <div id="timeline-points" class="timeline-points" aria-label="大步刻度"></div>
-          <div class="review-nav">
-            <button type="button" data-nav="first">初始</button>
-            <button type="button" data-nav="prev-point">上一大步</button>
-            <button type="button" data-nav="prev">上一步</button>
-            <button type="button" data-nav="next">下一步</button>
-            <button type="button" data-nav="next-point">下一大步</button>
-            <button type="button" data-nav="last">最後</button>
+          <div class="button-row">
+            <button type="button" id="review-checkpoint-action" data-action="checkpoint" class="soft"><span id="review-checkpoint-label">新增大步</span> <kbd>M</kbd></button>
           </div>
-          <div id="review-details"></div>
+          <div class="review-controls" id="review-scratch" hidden>
+            <p class="hint">結束暫編會捨棄變更，回到目前的覆盤步驟。</p>
+            <div class="button-row">
+              <button type="button" data-action="undo" id="review-undo" disabled>復原暫編</button>
+              <button type="button" data-action="redo" id="review-redo" disabled>重做暫編</button>
+            </div>
+          </div>
+          <div class="review-controls" id="review-navigation">
+            <label class="field"><span>解題路徑</span><select id="review-path"></select></label>
+            <input type="range" id="timeline" min="0" max="0" step="1" value="0" aria-label="覆盤時間軸">
+            <div id="timeline-points" class="timeline-points" aria-label="大步刻度"></div>
+            <div class="review-nav">
+              <button type="button" data-nav="first">初始</button>
+              <button type="button" data-nav="prev-point">上一大步</button>
+              <button type="button" data-nav="prev">上一步</button>
+              <button type="button" data-nav="next">下一步</button>
+              <button type="button" data-nav="next-point">下一大步</button>
+              <button type="button" data-nav="last">最後</button>
+            </div>
+            <div id="review-details"></div>
+            <button type="button" data-action="audit" class="quiet">查看操作日誌</button>
+          </div>
           <details id="review-notes" hidden>
-            <summary>編輯大步筆記</summary>
+            <summary>管理大步</summary>
             <div id="review-note-list" class="checkpoint-list"></div>
           </details>
-          <button type="button" data-action="audit" class="quiet">查看操作日誌</button>
         </section>
       </aside>
     </div>

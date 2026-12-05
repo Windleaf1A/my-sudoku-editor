@@ -2,10 +2,20 @@ import { initialBoard, isSolved, parsePuzzle, transact } from "./board.js";
 
 export const SCHEMA_VERSION = 3;
 export const DEFAULT_SETTINGS = { display: "notes", autoEliminate: true, tool: "normal" };
+export const PUZZLE_NAME_LIMIT = 120;
 export const newId = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 export const now = () => new Date().toISOString();
 
-export function createSession(input, settings = DEFAULT_SETTINGS, startedAt = now()) {
+export function parsePuzzleName(value) {
+  if (typeof value !== "string" || /[\r\n\u2028\u2029\uD800-\uDFFF]/u.test(value)) {
+    throw new Error("題目名稱必須是單行文字。");
+  }
+  const name = value.trim();
+  if (name.length > PUZZLE_NAME_LIMIT) throw new Error(`題目名稱最多 ${PUZZLE_NAME_LIMIT} 字元。`);
+  return name;
+}
+
+export function createSession(input, settings = DEFAULT_SETTINGS, startedAt = now(), name = "") {
   const puzzle = parsePuzzle(input);
   const board = initialBoard(puzzle);
   const path = { id: newId(), parentPathId: null, forkIndex: null, steps: [], checkpoints: [], cursor: 0 };
@@ -14,6 +24,7 @@ export function createSession(input, settings = DEFAULT_SETTINGS, startedAt = no
     schemaVersion: SCHEMA_VERSION,
     id: newId(),
     puzzle,
+    name: parsePuzzleName(name),
     paths: [path],
     activePathId: path.id,
     startedAt,
