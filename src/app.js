@@ -20,6 +20,7 @@ let view;
 let review;
 let submitDialog;
 let afterDialog;
+let onPuzzleImagePaste;
 let ready = false;
 let feedbackTimer;
 let lastTickSave = 0;
@@ -534,6 +535,7 @@ function openDialog(title, children, actions = [], onSubmit, onClose) {
   dialogError("");
   submitDialog = onSubmit;
   afterDialog = onClose;
+  onPuzzleImagePaste = undefined;
   updateModifiers({});
   if (!dialog.open) dialog.showModal();
 }
@@ -595,7 +597,24 @@ function startImportedPuzzle(raw) {
   newSession(puzzle);
 }
 
-const pastedImage = event => [...(event.clipboardData?.files ?? [])].find(file => file.type.startsWith("image/"));
+const isImageType = type => type.startsWith("image/");
+const isImageFile = file => isImageType(file.type) || (!file.type && /\.(png|jpe?g|webp)$/i.test(file.name));
+
+function pastedImage(data) {
+  for (const item of Array.from(data?.items ?? [])) {
+    if (item.kind !== "file") continue;
+    const file = item.getAsFile();
+    if (file && (isImageType(item.type) || isImageFile(file))) return file;
+  }
+  return Array.from(data?.files ?? []).find(isImageFile);
+}
+
+async function readClipboardImage() {
+  for (const item of await navigator.clipboard.read()) {
+    const type = item.types.includes("image/png") ? "image/png" : item.types.find(isImageType);
+    if (type) return item.getType(type);
+  }
+}
 
 function openPuzzleImport(value = "") {
   suspendImportTimer();
@@ -607,12 +626,6 @@ function openPuzzleImport(value = "") {
   input.setAttribute("autocapitalize", "off");
   const imageImport = button("從圖片匯入", {}, "soft");
   imageImport.addEventListener("click", () => openImageImport(input.value));
-  input.addEventListener("paste", event => {
-    const file = pastedImage(event);
-    if (!file) return;
-    event.preventDefault();
-    openImageImport(input.value, file);
-  });
   openDialog("匯入題目", [
     field("81 字元題目字串", input),
     imageImport,
@@ -624,6 +637,7 @@ function openPuzzleImport(value = "") {
     if (format === "sdn" || format === "sdn-packed" || format === "json") return importText(input.value);
     startImportedPuzzle(input.value);
   }, restoreImportTimer);
+  onPuzzleImagePaste = image => { if (image) openImageImport(input.value, image); };
   input.focus();
 }
 
@@ -682,7 +696,16 @@ function openImageImport(previousText, initialFile) {
   const file = element("input");
   file.type = "file";
   file.accept = "image/png,image/jpeg,image/webp";
-  const status = element("p", "可選檔或貼上圖片。請使用清楚、完整且只有給定數字的 9 × 9 棋盤。辨識在此瀏覽器內完成。", "hint");
+  const pasteTarget = element("input");
+  pasteTarget.id = "puzzle-image-paste";
+  pasteTarget.type = "text";
+  pasteTarget.inputMode = "none";
+  pasteTarget.autocomplete = "off";
+  pasteTarget.placeholder = "按 ⌘V／Ctrl+V，或長按後選「貼上」";
+  pasteTarget.addEventListener("beforeinput", event => event.preventDefault());
+  const pasteButton = button("貼上剪貼簿圖片", {}, "soft");
+  pasteButton.hidden = !navigator.clipboard?.read;
+  const status = element("p", "請使用清楚、完整且只有給定數字的 9 × 9 棋盤。辨識在此瀏覽器內完成。", "hint");
   status.id = "image-import-status";
   status.setAttribute("role", "status");
   const result = element("div");
@@ -692,9 +715,9 @@ function openImageImport(previousText, initialFile) {
   start.disabled = true;
   let puzzle;
   let latestScan = 0;
+  const isCurrent = id => id === latestScan && pane.isConnected && dialog.open;
   async function scan(image) {
     const id = ++latestScan;
-    const isCurrent = () => id === latestScan && pane.isConnected && dialog.open;
     puzzle = undefined;
     start.disabled = true;
     result.replaceChildren();
@@ -702,9 +725,9 @@ function openImageImport(previousText, initialFile) {
     status.textContent = "正在辨識棋盤與給定數字…";
     try {
       const { recognizePuzzleImage } = await import("./puzzle-image.js");
-      if (!isCurrent()) return;
+      if (!isCurrent(id)) return;
       const reading = await recognizePuzzleImage(image);
-      if (!isCurrent()) return;
+      if (!isCurrent(id)) return;
       const count = reading.cells.filter(cell => cell.digit).length;
       const uncertain = reading.cells.filter(cell => cell.uncertain).length;
       status.textContent = `辨識出 ${count} 個給定數字。請對照原圖校對所有格子，空格可留白。` +
@@ -712,24 +735,37 @@ function openImageImport(previousText, initialFile) {
       result.replaceChildren(imageProofreading(reading, value => { puzzle = value; dialogError(""); }));
       start.disabled = false;
     } catch (error) {
-      if (!isCurrent()) return;
+      if (!isCurrent(id)) return;
       status.textContent = "請重新選擇或貼上圖片。";
       dialogError(error.message);
     }
   }
   file.addEventListener("change", () => { if (file.files.length) scan(file.files[0]); });
-  pane.addEventListener("paste", event => {
-    const image = pastedImage(event);
-    if (!image) return;
-    event.preventDefault();
+  function scanPastedImage(image) {
+    if (!image) {
+      dialogError("剪貼簿裡沒有可辨識的圖片。請先複製圖片本身或螢幕截圖，也可以直接選檔。");
+      return;
+    }
     file.value = "";
     scan(image);
+  }
+  pasteButton.addEventListener("click", async () => {
+    const attempt = latestScan;
+    pasteButton.disabled = true;
+    dialogError("");
+    try {
+      const image = await readClipboardImage();
+      if (isCurrent(attempt)) scanPastedImage(image);
+    } catch {
+      if (isCurrent(attempt)) dialogError("瀏覽器無法讀取剪貼簿。請在貼上區按 ⌘V／Ctrl+V，或直接選檔。");
+    } finally { pasteButton.disabled = false; }
   });
-  pane.append(field("選擇題目圖片", file), status, result);
+  pane.append(field("選擇題目圖片", file), field("貼上題目圖片", pasteTarget), pasteButton, status, result);
   openDialog("從圖片匯入題目", [pane], [back, start], () => {
     if (puzzle !== undefined) startImportedPuzzle(puzzle);
   }, restoreImportTimer);
-  file.focus();
+  onPuzzleImagePaste = scanPastedImage;
+  pasteTarget.focus({ preventScroll: true });
   if (initialFile) scan(initialFile);
 }
 
@@ -1155,6 +1191,14 @@ dialog.addEventListener("close", () => {
   if (dialog.open) return;
   afterDialog?.();
   afterDialog = null;
+  onPuzzleImagePaste = undefined;
+});
+document.addEventListener("paste", event => {
+  if (!dialog.open || dialogBusy || !onPuzzleImagePaste || event.defaultPrevented) return;
+  const image = pastedImage(event.clipboardData);
+  if (!image && event.target.id !== "puzzle-image-paste") return;
+  event.preventDefault();
+  onPuzzleImagePaste(image);
 });
 $("dialog-form").addEventListener("submit", async event => {
   event.preventDefault();

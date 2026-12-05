@@ -409,6 +409,8 @@ async function exerciseImageImport() {
   pressDigit(1);
   const previous = stepCount();
   const win = frame.contentWindow;
+  let readClipboard;
+  Object.defineProperty(win.navigator, "clipboard", { configurable: true, value: { read: () => readClipboard() } });
   const transfer = blob => {
     const data = new win.DataTransfer();
     data.items.add(new win.File([blob], "test-puzzle", { type: blob.type }));
@@ -450,6 +452,10 @@ async function exerciseImageImport() {
   eq(boardDigits(), EXAMPLE, "只匯入校對後的給定數字");
 
   click(action("import"));
+  const textClipboard = new win.DataTransfer();
+  textClipboard.setData("text/plain", EXAMPLE);
+  const pasteText = () => new win.ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: textClipboard });
+  assert(get("#puzzle-input").dispatchEvent(pasteText()), "一般題目字串仍可用瀏覽器預設貼上");
   const dark = await puzzleImage(EXAMPLE, { dark: true });
   get("#puzzle-input").dispatchEvent(new win.ClipboardEvent("paste", {
     bubbles: true, cancelable: true, clipboardData: transfer(dark),
@@ -458,10 +464,32 @@ async function exerciseImageImport() {
   eq(digits(), EXAMPLE, "辨識深色 PNG 圖片");
 
   const empty = await puzzleImage(EMPTY_PUZZLE, { format: "image/webp" });
-  get('#dialog-body input[type="file"]').dispatchEvent(new win.ClipboardEvent("paste", {
-    bubbles: true, cancelable: true, clipboardData: transfer(empty),
-  }));
+  const back = get("#dialog-actions button[type=button]");
+  const pasteFromItems = new win.ClipboardEvent("paste", { bubbles: true, cancelable: true });
+  Object.defineProperty(pasteFromItems, "clipboardData", {
+    value: { files: [], items: transfer(empty).items },
+  });
+  back.focus();
+  assert(!back.dispatchEvent(pasteFromItems), "焦點在對話框按鈕時也接收僅有 items 的圖片");
   await until(() => fields().length === 81 && digits() === EMPTY_PUZZLE, "全空白圖片保留為 81 個空格");
+  assert(fields()[0].dispatchEvent(pasteText()), "校對欄位仍可正常貼上文字");
+  assert(!get("#puzzle-image-paste").dispatchEvent(pasteText()), "圖片貼上欄不會插入文字");
+  assert(text("#dialog-error").includes("沒有可辨識的圖片"), "剪貼簿沒有圖片時提供提示");
+
+  const pasteButton = [...get("#dialog-body").querySelectorAll("button")].find(node => node.textContent === "貼上剪貼簿圖片");
+  readClipboard = async () => { throw new win.DOMException("clipboard denied", "NotAllowedError"); };
+  pasteButton.click();
+  await until(() => text("#dialog-error").includes("瀏覽器無法讀取"), "瀏覽器拒絕讀取時仍提示其他貼上方式");
+  readClipboard = async () => [{ types: ["text/plain", "image/png"], getType: async type => {
+    eq(type, "image/png", "只讀取剪貼簿的圖片格式");
+    return dark;
+  } }];
+  pasteButton.click();
+  await until(() => fields().length === 81 && digits() === EXAMPLE, "透過剪貼簿按鈕取得圖片並辨識");
+  const pasteFromFiles = new win.ClipboardEvent("paste", { bubbles: true, cancelable: true });
+  Object.defineProperty(pasteFromFiles, "clipboardData", { value: { files: transfer(empty).files } });
+  get("#puzzle-image-paste").dispatchEvent(pasteFromFiles);
+  await until(() => fields().length === 81 && digits() === EMPTY_PUZZLE, "只有 files 的剪貼簿圖片也能匯入");
   click(`#dialog ${action("close-dialog")}`);
   eq(boardDigits(), EXAMPLE, "取消校對保留目前題目");
   await loadFrame();
@@ -509,6 +537,11 @@ async function exerciseClearHistory() {
     click(action("library"));
     eq(list().length, 1, "清空後可正常建立新的題目紀錄");
     click(`#dialog ${action("close-dialog")}`);
+    const current = await openStorage(indexedDB, testDb);
+    try {
+      const saved = await current.load();
+      assert(saved.sessions.length === 1 && saved.sessions[0].id === saved.activeId, "新題已寫入清空後的資料庫");
+    } finally { current.close(); }
     await loadFrame();
     eq(text("#heading"), "解題盤面", "清空後的新紀錄仍可保存並載入");
   } finally { stale.close(); }
