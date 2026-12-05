@@ -1,4 +1,4 @@
-import { DIGITS, COLORS, EXAMPLE, EMPTY_PUZZLE, boardString, candidateText, coordinate, findConflicts,
+import { DIGITS, COLORS, COLOR_IDS, EXAMPLE, EMPTY_PUZZLE, boardString, candidateText, coordinate, findConflicts,
   initialBoard, parsePuzzle } from "./board.js";
 import { activePath, audit, boardAt, changeCheckpoint, commit, createClock, createSession, moveCursor, reviewIndex } from "./history.js";
 import { importRecord, openStorage, serializeSession, sessionSummary } from "./storage.js";
@@ -47,7 +47,8 @@ function writeOutline(value) {
 const actionLabels = {
   place: "填入或替換大數字", "clear-value": "清除大數字", corner: "切換角落標記",
   "clear-corner": "清除角落標記", candidate: "切換中央候選", "clear-candidate": "清除中央候選",
-  "auto-fill": "自動填候選", color: "切換染色", "clear-color": "清除染色", "clear-all-colors": "清除全盤染色",
+  "auto-fill": "自動填候選", "prune-candidates": "刪除不合法候選",
+  color: "切換染色", "clear-color": "清除染色", "clear-all-colors": "清除全盤染色",
 };
 const fieldLabels = {
   value: "大數字", cornerMarks: "角落", candidates: "候選", candidateColors: "候選色",
@@ -71,10 +72,14 @@ const colorTargetButtons = [...document.querySelectorAll("[data-color-target]")]
 const navButtons = [...document.querySelectorAll("[data-nav]")];
 const digitButtons = DIGITS.map(digit => button(digit, { digit }));
 $("digits").append(...digitButtons);
-const paletteButtons = Object.entries(COLORS).map(([id, { label, fill }]) => {
-  const swatch = button(label, { color: id });
+const paletteButtons = COLOR_IDS.map((id, index) => {
+  const { label, fill } = COLORS[id];
+  const shortcut = String(index + 1);
+  const swatch = button("", { color: id });
+  swatch.append(element("kbd", shortcut), element("span", `${label}色`));
   swatch.style.setProperty("--swatch", fill);
-  swatch.setAttribute("aria-label", `${label}色`);
+  swatch.setAttribute("aria-label", `${label}色，快捷鍵 ${shortcut}`);
+  swatch.setAttribute("aria-keyshortcuts", shortcut);
   return swatch;
 });
 $("palette").append(...paletteButtons);
@@ -92,7 +97,7 @@ function storageError(error) {
 }
 
 function save(makeActive = false, item = session) {
-  if (!storage || item.id === deletingId) return;
+  if (!storage || clearingLibrary || !sessions.has(item.id) || item.id === deletingId) return;
   const snapshot = item === session ? { ...item, elapsedMs: elapsed() } : item;
   storage.save(snapshot, makeActive).catch(storageError);
 }
@@ -150,10 +155,10 @@ function newSession(puzzle) {
 }
 
 function apply(action) {
-  if (!canEdit()) return;
-  if (!commit(session, action, stamp())) return;
+  if (!canEdit() || !commit(session, action, stamp())) return false;
   if (session.completedAt) clock.reset();
   save();
+  return true;
 }
 
 function editDraft(digit) {
@@ -179,18 +184,20 @@ function pickDigit(digit, tool = currentTool()) {
   }
   if (tool === "corner" && view.display === "grid") return;
   if (tool === "color") {
-    if (isCandidateColor(view, tool) && view.focus !== null && board()[view.focus].candidates.includes(digit)) {
-      selectMark(view, view.focus, digit, view.multi);
-    }
+    colorAction("color", COLOR_IDS[digit - 1]);
     return;
   }
   apply({ kind: tool === "corner" ? "corner" : "candidate", digit, cells: [...view.selected] });
 }
 
+function selectedColorCandidates(currentBoard) {
+  return view.allSelected
+    ? currentBoard.flatMap((cell, i) => cell.candidates.map(digit => ({ i, digit }))) : [...view.marks.values()];
+}
+
 function colorAction(kind, color) {
   const target = isCandidateColor(view) ? "candidate" : "cell";
-  const candidates = view.allSelected
-    ? board().flatMap((cell, i) => cell.candidates.map(digit => ({ i, digit }))) : [...view.marks.values()];
+  const candidates = target === "candidate" ? selectedColorCandidates(board()) : [];
   if (kind === "color" && !(target === "cell" ? view.selected.size : candidates.length)) {
     feedback(target === "cell" ? "請先選取格子。" : "請先選取盤面上的候選數字。");
     return;
@@ -243,7 +250,17 @@ function enterEditor(puzzle) {
   selectCell(view, 0);
 }
 
+function openBlankDraft(settings) {
+  clock.reset();
+  session = createSession(EMPTY_PUZZLE, { ...settings, tool: "normal" });
+  modifiers = {};
+  review = undefined;
+  reviewNoteKey = undefined;
+  enterEditor(EMPTY_PUZZLE);
+}
+
 function leaveEditor() {
+  if (!sessions.has(session.id)) return;
   screen = "solve";
   view = solveView;
   if (session.autoPaused) resume("return");
@@ -352,6 +369,7 @@ function renderTools(currentBoard) {
   $("solve-panel").querySelector("h2").textContent = edit ? "解題工具" : screen === "editor" ? "輸入給定數字" : "盤面檢視";
   $("solve-panel").querySelector(".tools").hidden = !edit;
   $("editor-panel").hidden = screen !== "editor";
+  $("cancel-editor").hidden = !sessions.has(session.id);
   $("assist-panel").hidden = !edit;
   $("history-panel").hidden = !edit;
   $("review-panel").hidden = screen !== "review";
@@ -362,7 +380,7 @@ function renderTools(currentBoard) {
   $("multi").hidden = !edit;
   $("selection-actions").hidden = false;
   $("unselect").disabled = view.selected.size === 0;
-  $("digits").hidden = coloring && !candidateColor;
+  $("digits").hidden = coloring;
   $("tool-hint").hidden = false;
   $("clear-highlight").hidden = screen === "editor";
   $("clear-highlight").disabled = view.highlight === null;
@@ -379,12 +397,11 @@ function renderTools(currentBoard) {
   for (const node of colorTargetButtons) pressed(node, node.dataset.colorTarget === view.colorTarget);
   for (const node of digitButtons) {
     pressed(node, view.highlight === Number(node.dataset.digit));
-    node.disabled = coloring && (view.focus === null || !currentBoard[view.focus].candidates.includes(Number(node.dataset.digit)));
   }
+  const marked = candidateColor ? selectedColorCandidates(currentBoard).map(({ i, digit }) => currentBoard[i].candidateColors[digit] ?? [])
+    : [...view.selected].map(i => currentBoard[i].cellColors);
   for (const node of paletteButtons) {
     const { color } = node.dataset;
-    const marked = candidateColor ? [...view.marks.values()].map(({ i, digit }) => currentBoard[i].candidateColors[digit] ?? [])
-      : [...view.selected].map(i => currentBoard[i].cellColors);
     pressed(node, marked.length > 0 && marked.every(colors => colors.includes(color)));
   }
 
@@ -395,8 +412,8 @@ function renderTools(currentBoard) {
     normal: `${selection}。${view.selected.size ? "填數時同步高亮。" : "按數字切換高亮。"}`,
     corner: view.display === "grid" ? "九宮格模式停用角落標記。" : `${selection}。角落筆記獨立於中央候選。`,
     center: `${selection}。再次輸入同一數字可消去候選。`,
-    color: candidateColor ? `${view.allSelected ? "已全選所有候選" : `已選 ${view.marks.size} 個候選`}。點選候選數字後套用顏色。`
-      : `${selection}。每格最多四種顏色。`,
+    color: candidateColor ? `${view.allSelected ? "已全選所有候選" : `已選 ${view.marks.size} 個候選`}。選好候選後按 1–9 染色。`
+      : `${selection}。按 1–9 染色，每格最多四色。`,
   };
   const highlight = view.highlight ? `目前高亮 ${view.highlight}。` : "";
   $("tool-hint").textContent = screen === "editor" ? "點選格子，再輸入要固定的數字。"
@@ -503,6 +520,7 @@ function render() {
 let suspendedForImport = false;
 let dialogBusy = false;
 let deletingId;
+let clearingLibrary = false;
 
 function dialogError(message) {
   $("dialog-error").textContent = message;
@@ -526,8 +544,8 @@ function field(label, input) {
   return node;
 }
 
-function submitButton(label) {
-  const node = button(label, {}, "primary");
+function submitButton(label, className = "primary") {
+  const node = button(label, {}, className);
   node.type = "submit";
   return node;
 }
@@ -570,27 +588,149 @@ function restoreImportTimer() {
   else if (session.autoPaused) resume("return");
 }
 
-function openPuzzleImport() {
+function startImportedPuzzle(raw) {
+  const puzzle = parsePuzzle(raw);
+  suspendedForImport = false;
+  dialog.close();
+  newSession(puzzle);
+}
+
+const pastedImage = event => [...(event.clipboardData?.files ?? [])].find(file => file.type.startsWith("image/"));
+
+function openPuzzleImport(value = "") {
   suspendImportTimer();
   const input = element("textarea");
   input.id = "puzzle-input";
+  input.value = value;
   input.placeholder = "貼上 81 個數字。用 0 或 . 代表空格。";
   input.spellcheck = false;
   input.setAttribute("autocapitalize", "off");
+  const imageImport = button("從圖片匯入", {}, "soft");
+  imageImport.addEventListener("click", () => openImageImport(input.value));
+  input.addEventListener("paste", event => {
+    const file = pastedImage(event);
+    if (!file) return;
+    event.preventDefault();
+    openImageImport(input.value, file);
+  });
   openDialog("匯入題目", [
     field("81 字元題目字串", input),
+    imageImport,
     button("帶入示範題", { action: "example" }),
     button("匯入解題過程", { action: "import-session" }, "soft"),
     element("p", "也可以直接貼上以 @SDN1 開頭的解題過程字串，會匯入完整紀錄。", "hint"),
   ], [submitButton("開始解題")], () => {
     const format = detectFormat(input.value);
     if (format === "sdn" || format === "sdn-packed" || format === "json") return importText(input.value);
-    const puzzle = parsePuzzle(input.value);
-    suspendedForImport = false;
-    dialog.close();
-    newSession(puzzle);
+    startImportedPuzzle(input.value);
   }, restoreImportTimer);
   input.focus();
+}
+
+function imageProofreading({ cells: readings, preview }, setPuzzle) {
+  const review = element("div", undefined, "image-import-review");
+  const original = element("figure");
+  preview.setAttribute("role", "img");
+  preview.setAttribute("aria-label", "原圖的棋盤範圍");
+  original.append(element("figcaption", "原圖"), preview);
+  const sheet = element("fieldset");
+  sheet.append(element("legend", "校對給定數字"));
+  const grid = element("div", undefined, "image-import-grid");
+  const inputs = readings.map(({ digit, uncertain }, i) => {
+    const input = element("input");
+    input.type = "text";
+    input.inputMode = "numeric";
+    input.maxLength = 1;
+    input.autocomplete = "off";
+    input.value = digit || "";
+    input.tabIndex = i === 0 ? 0 : -1;
+    input.setAttribute("aria-label", coordinate(i));
+    if (uncertain) input.setAttribute("aria-describedby", "image-import-status");
+    input.toggleAttribute("data-uncertain", uncertain);
+    input.addEventListener("focus", () => {
+      for (const item of inputs) item.tabIndex = item === input ? 0 : -1;
+      input.select();
+    });
+    input.addEventListener("input", () => {
+      input.value = input.value.normalize("NFKC").replace(/[^1-9]/g, "");
+      input.removeAttribute("data-uncertain");
+      input.removeAttribute("aria-describedby");
+      updatePuzzle();
+    });
+    input.addEventListener("keydown", event => {
+      if (!event.key.startsWith("Arrow") || event.altKey || event.metaKey || event.ctrlKey) return;
+      event.preventDefault();
+      inputs[moveIndex(i, event.key)].focus();
+    });
+    return input;
+  });
+  function updatePuzzle() {
+    const puzzle = inputs.map(input => input.value || "0").join("");
+    const conflicts = findConflicts(initialBoard(puzzle));
+    inputs.forEach((input, i) => input.setAttribute("aria-invalid", String(conflicts.has(i))));
+    setPuzzle(puzzle);
+  }
+  grid.append(...inputs);
+  sheet.append(grid);
+  review.append(original, sheet);
+  updatePuzzle();
+  return review;
+}
+
+function openImageImport(previousText, initialFile) {
+  const pane = element("div", undefined, "image-import");
+  const file = element("input");
+  file.type = "file";
+  file.accept = "image/png,image/jpeg,image/webp";
+  const status = element("p", "可選檔或貼上圖片。請使用清楚、完整且只有給定數字的 9 × 9 棋盤。辨識在此瀏覽器內完成。", "hint");
+  status.id = "image-import-status";
+  status.setAttribute("role", "status");
+  const result = element("div");
+  const back = button("返回題目字串", {});
+  back.addEventListener("click", () => openPuzzleImport(previousText));
+  const start = submitButton("開始解題");
+  start.disabled = true;
+  let puzzle;
+  let latestScan = 0;
+  async function scan(image) {
+    const id = ++latestScan;
+    const isCurrent = () => id === latestScan && pane.isConnected && dialog.open;
+    puzzle = undefined;
+    start.disabled = true;
+    result.replaceChildren();
+    dialogError("");
+    status.textContent = "正在辨識棋盤與給定數字…";
+    try {
+      const { recognizePuzzleImage } = await import("./puzzle-image.js");
+      if (!isCurrent()) return;
+      const reading = await recognizePuzzleImage(image);
+      if (!isCurrent()) return;
+      const count = reading.cells.filter(cell => cell.digit).length;
+      const uncertain = reading.cells.filter(cell => cell.uncertain).length;
+      status.textContent = `辨識出 ${count} 個給定數字。請對照原圖校對所有格子，空格可留白。` +
+        (uncertain ? ` 黃色標出 ${uncertain} 個需優先檢查的格子。` : "");
+      result.replaceChildren(imageProofreading(reading, value => { puzzle = value; dialogError(""); }));
+      start.disabled = false;
+    } catch (error) {
+      if (!isCurrent()) return;
+      status.textContent = "請重新選擇或貼上圖片。";
+      dialogError(error.message);
+    }
+  }
+  file.addEventListener("change", () => { if (file.files.length) scan(file.files[0]); });
+  pane.addEventListener("paste", event => {
+    const image = pastedImage(event);
+    if (!image) return;
+    event.preventDefault();
+    file.value = "";
+    scan(image);
+  });
+  pane.append(field("選擇題目圖片", file), status, result);
+  openDialog("從圖片匯入題目", [pane], [back, start], () => {
+    if (puzzle !== undefined) startImportedPuzzle(puzzle);
+  }, restoreImportTimer);
+  file.focus();
+  if (initialFile) scan(initialFile);
 }
 
 function openSessionImport() {
@@ -702,7 +842,29 @@ function openLibrary() {
     list.append(entry);
   }
   if (!list.childElementCount) list.append(element("p", "目前沒有解題紀錄。", "hint"));
-  openDialog("題目歷史", [list, button("匯入解題過程", { action: "import-session" })]);
+  const commands = [button("匯入解題過程", { action: "import-session" })];
+  if (ordered.length) commands.push(button("刪除全部紀錄", { action: "delete-all-records" }, "danger"));
+  openDialog("題目歷史", [list], commands);
+}
+
+function confirmClearLibrary() {
+  if (!sessions.size) return;
+  const cancel = button("取消", { action: "library" });
+  openDialog("刪除全部解題紀錄", [
+    element("p", `將永久刪除此瀏覽器中的 ${sessions.size} 筆紀錄，包含目前題目、解題時間、大步和封存分支。刪除後會回到空白建題畫面。`),
+  ], [cancel, submitButton("永久刪除全部紀錄", "primary danger")], async () => {
+    if (!storage) throw new Error("目前無法存取本機資料庫，請重新整理後再試。");
+    clearingLibrary = true;
+    try {
+      await storage.clearAll();
+      sessions.clear();
+      openBlankDraft(session.settings);
+      dialog.close();
+      render();
+      feedback("已刪除全部解題紀錄。");
+    } finally { clearingLibrary = false; }
+  });
+  cancel.focus();
 }
 
 function pickLibraryItem(id, action) {
@@ -768,7 +930,8 @@ function openSettings() {
   outlineSelect.value = outline;
   const shortcuts = element("dl", undefined, "shortcut-list");
   const rows = [
-    ["1–9", "使用目前工具"], ["方向鍵", "移動格子（在邊界環繞）或切換覆盤小步"],
+    ["1–9", "使用目前工具，染色模式下對應色票"], ["方向鍵", "移動格子（在邊界環繞）或切換覆盤小步"],
+    ["Alt / Option + 數字", "在個別候選染色模式選取焦點格的候選"],
     ["N / K / C / G", "大數字、角落、中央候選、染色"],
     ["Shift + 數字", "暫用角落。九宮格模式停用角落"],
     ["Shift + 點選或方向鍵", "加選點到或移到的格子"],
@@ -819,12 +982,13 @@ function moveHistory(direction) {
 }
 
 const actions = {
-  import: openPuzzleImport,
+  import: () => openPuzzleImport(),
+  "delete-all-records": confirmClearLibrary,
   "import-session": openSessionImport,
   example: () => { $("puzzle-input").value = EXAMPLE; $("puzzle-input").focus(); },
   new: () => openDialog("新題", [
     button("從空白盤面建題", { action: "edit-blank" }, "primary"),
-    button("編輯目前題目的原始給定數字", { action: "edit-givens" }),
+    ...(sessions.has(session.id) ? [button("編輯目前題目的原始給定數字", { action: "edit-givens" })] : []),
     button("開始示範題", { action: "restart-example" }),
   ]),
   "edit-blank": () => { dialog.close(); enterEditor(EMPTY_PUZZLE); },
@@ -853,6 +1017,10 @@ const actions = {
   redo: () => moveHistory(1),
   checkpoint: () => { if (canEdit()) openCheckpoint(); },
   fill: () => apply({ kind: "auto-fill", all: false }),
+  "prune-candidates": () => {
+    const changed = apply({ kind: "prune-candidates" });
+    feedback(changed ? "已刪除不合法的中央候選。" : "沒有需要刪除的中央候選。");
+  },
   recalculate: () => confirmAction("重新計算所有候選", "全部重算會依目前大數字產生合法候選，可能還原先前手動消去的數字。",
     "全部重算", () => apply({ kind: "auto-fill", all: true })),
   clear: event => clearEntry(currentTool(modifierKeys(event))),
@@ -1012,8 +1180,12 @@ function handleShortcut(event) {
     if (lower === "a" && canEdit()) selectAll(view);
     else if (lower === "z" && canEdit()) moveHistory(event.shiftKey ? 1 : -1);
     else return false;
-  } else if (event.altKey) return false;
-  else if (digit) pickDigit(digit);
+  } else if (event.altKey) {
+    const i = view.focus;
+    if (command || !digit || !isCandidateColor(view, currentTool()) || i === null ||
+        !board()[i].candidates.includes(digit)) return false;
+    selectMark(view, i, digit, view.multi);
+  } else if (digit) pickDigit(digit);
   else if (key === "Delete" || key === "Backspace") clearEntry();
   else if (command) return false;
   else if (key === "Escape") {
@@ -1102,6 +1274,7 @@ async function boot() {
     for (const item of library.sessions) sessions.set(item.id, item);
     const saved = sessions.get(library.activeId) ?? library.sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
     if (saved) enterSession(saved);
+    else if (library.historyCleared) { openBlankDraft(); render(); }
     else newSession(EXAMPLE);
   } catch (error) {
     storage = undefined;

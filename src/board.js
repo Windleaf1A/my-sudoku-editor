@@ -3,12 +3,15 @@ export const INDICES = Array.from({ length: 81 }, (_, i) => i);
 export const EMPTY_PUZZLE = "0".repeat(81);
 export const EXAMPLE = "530070000600195000098000060800060003400803001700020006060000280000419005000080079";
 export const COLORS = {
-  red: { label: "紅", fill: "#f4aab3" },
-  blue: { label: "藍", fill: "#a8c8ff" },
-  green: { label: "綠", fill: "#a7daba" },
-  yellow: { label: "黃", fill: "#f8de87" },
-  purple: { label: "紫", fill: "#d4b6ef" },
-  orange: { label: "橙", fill: "#ffc29b" },
+  red: { label: "紅", fill: "#f4aab3", code: "r" },
+  blue: { label: "藍", fill: "#a8c8ff", code: "b" },
+  green: { label: "綠", fill: "#a7daba", code: "g" },
+  yellow: { label: "黃", fill: "#f8de87", code: "y" },
+  purple: { label: "紫", fill: "#d4b6ef", code: "p" },
+  orange: { label: "橙", fill: "#ffc29b", code: "o" },
+  pink: { label: "粉紅", fill: "#eea3d0", code: "m", sdnVersion: 3 },
+  teal: { label: "青綠", fill: "#87dade", code: "t", sdnVersion: 3 },
+  gray: { label: "灰", fill: "#c3c9d2", code: "s", sdnVersion: 3 },
 };
 export const COLOR_IDS = Object.keys(COLORS);
 
@@ -151,6 +154,17 @@ export function transact(board, action, autoEliminate = true) {
       if (cell.value !== null || (!action.all && hasCandidates)) continue;
       const candidates = legalCandidates(board, i);
       update(i, { candidates, candidateColors: updateColors(cell, candidates), candidatesInitialized: true }, "auto-fill");
+    }
+  }
+
+  if (kind === "prune-candidates") {
+    for (const i of INDICES) {
+      const cell = board[i];
+      if (cell.value !== null || !cell.candidates.length) continue;
+      const legal = legalCandidates(board, i);
+      const candidates = cell.candidates.filter(digit => legal.includes(digit));
+      if (candidates.length === cell.candidates.length) continue;
+      update(i, { candidates, candidateColors: updateColors(cell, candidates) });
     }
   }
 

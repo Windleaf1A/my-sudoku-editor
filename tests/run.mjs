@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { boardString, candidateText, EMPTY_PUZZLE, EXAMPLE, findConflicts, getPeers, initialBoard, isSolved,
+import { boardString, candidateText, COLOR_IDS, EMPTY_PUZZLE, EXAMPLE, findConflicts, getPeers, initialBoard, isSolved,
   legalCandidates, parsePuzzle, transact } from "../src/board.js";
 import { activePath, audit, boardAt, changeCheckpoint, commit, createClock, createSession, moveCursor, reviewIndex,
   SCHEMA_VERSION } from "../src/history.js";
@@ -92,6 +92,53 @@ test("peer elimination clears marks and colors in the same reversible transactio
   commit(session, { kind: "clear-value", cells: [0] }, 400);
   assert.deepEqual(boardAt(session)[1].candidates, []);
   assert.equal(boardAt(session)[0].candidatesInitialized, false);
+});
+
+test("pruning removes only illegal central candidates and round-trips the single step", async () => {
+  const source = createSession("5" + EMPTY_PUZZLE.slice(1), { autoEliminate: false }, START);
+  let ms = 0;
+  const time = () => new Date(Date.parse(START) + (ms += 100)).toISOString();
+  const act = action => { const timestamp = time(); return commit(source, action, ms, timestamp); };
+  const move = dir => { const timestamp = time(); return moveCursor(source, dir, ms, timestamp); };
+  const prune = { kind: "prune-candidates" };
+  act({ kind: "candidate", cells: [3, 10, 36, 40], digit: 5 });
+  act({ kind: "candidate", cells: [3], digit: 2 });
+  act({ kind: "candidate", cells: [36], digit: 7 });
+  act({ kind: "place", cells: [27], digit: 7 });
+  act({ kind: "corner", cells: [3, 10], digit: 5 });
+  act(markColor(3, 5, "blue"));
+  act(markColor(3, 2, "red"));
+  act(cellColor([3], "green"));
+  const before = boardAt(source);
+  const index = activePath(source).cursor;
+  assert.deepEqual(before[36].candidates, [5, 7]);
+  assert.ok(act(prune));
+  assert.equal(activePath(source).cursor, index + 1);
+  const after = boardAt(source);
+  assert.deepEqual(after[3], { ...before[3], candidates: [2], candidateColors: { 2: ["red"] } });
+  assert.deepEqual(after[10], { ...before[10], candidates: [] });
+  assert.deepEqual(after[36], { ...before[36], candidates: [] });
+  assert.deepEqual(after[40], before[40]);
+  assert.deepEqual(after[8], before[8]);
+  assert.deepEqual(after[27], before[27]);
+  assert.equal(act(prune), false);
+  assert.equal(activePath(source).cursor, index + 1);
+  assert.ok(move(-1));
+  assert.deepEqual(boardAt(source), before);
+  assert.ok(move(1));
+  assert.deepEqual(boardAt(source), after);
+  assert.ok(move(-1));
+  act({ kind: "candidate", cells: [40], digit: 4 });
+  assert.equal(source.paths.length, 2);
+  assert.deepEqual(boardAt(source, source.paths[0], index + 1), after);
+
+  const text = encodeSdnText(source);
+  assert.match(text, /rv=4/);
+  assert.match(text, / FP\n/);
+  assertSameSolve((await decodeSdn(text)).session, source);
+  assertSameSolve((await decodeSdn(await encodeSdn(source, { packed: true }))).session, source);
+  assert.deepEqual(deserializeSession(serializeSession(source)), source);
+  await assert.rejects(decodeSdn(resign(text, body => body.replace("rv=4", "rv=3"))), /需要規則版本 4/);
 });
 
 test("multicell removal requires every selected editable cell to have the mark", () => {
@@ -578,6 +625,31 @@ test("SDN preserves selection order for candidate coloring and clearing", async 
   }
 });
 
+test("all nine colors round-trip in both SDN and Session JSON", async () => {
+  const source = createSession(EMPTY_PUZZLE, undefined, START);
+  let elapsedMs = 0;
+  const act = action => {
+    elapsedMs += 100;
+    assert.ok(commit(source, action, elapsedMs, new Date(Date.parse(START) + elapsedMs).toISOString()));
+  };
+  assert.equal(COLOR_IDS.length, 9);
+  for (const [i, color] of COLOR_IDS.entries()) {
+    act({ kind: "candidate", cells: [i], digit: 5 });
+    act(cellColor([i], color));
+    act(markColor(i, 5, color));
+  }
+  const text = encodeSdnText(source);
+  assert.match(text, /rv=3/);
+  for (const colorCode of ["m", "t", "s"]) {
+    assert.ok(text.includes("Q+" + colorCode));
+    assert.ok(text.includes("W+" + colorCode));
+  }
+  assertSameSolve((await decodeSdn(text)).session, source);
+  assertSameSolve((await decodeSdn(await encodeSdn(source, { packed: true }))).session, source);
+  assert.deepEqual(deserializeSession(serializeSession(source)), source);
+  await assert.rejects(decodeSdn(resign(text, body => body.replace("rv=3", "rv=2"))), /需要規則版本 3/);
+});
+
 test("SDN checks note lengths on export and Session JSON preserves long notes", async () => {
   const source = createSession(EMPTY_PUZZLE, undefined, START);
   const max = "字".repeat(SDN_LIMITS.textChars);
@@ -638,7 +710,7 @@ test("SDN rejects corrupt or invalid records atomically", async () => {
     [resign(text, body => body.replace("K-41314", "K-41314K-41314")), /目標與實際變更不符/],
     [resign(text, body => body.replace("V134", "V115")), /沒有改變盤面/],
     [resign(text, body => body.replace(/(?<=\})=[0-9a-f]{8}/, "=00000000")), /盤面雜湊不符/],
-    [resign(text, body => body.replace("rv=1", "rv=3")), /規則版本/],
+    [resign(text, body => body.replace("rv=1", "rv=5")), /規則版本/],
     [resign(text, body => body.replace("QX", "Q+b11Q+g11Q+y11Q+o11QX")), /四種/],
     [resign(text, body => body.replace("QX", "(QX)")), /不支援合併操作/],
     [resign(text, body => body.replace(/=[0-9a-f]{8}$/, "") + "R"), /無法執行/],

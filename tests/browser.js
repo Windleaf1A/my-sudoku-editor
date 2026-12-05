@@ -7,7 +7,10 @@ import { completedFixture, withBranches } from "./fixtures.js";
 const frame = document.querySelector("#app");
 const result = document.querySelector("#result");
 const run = document.querySelector("#run");
+const appUrl = new URL("../index.html", location.href);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+let appMarkup;
+let testDb;
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
@@ -99,6 +102,42 @@ async function exerciseEmptyDatabase() {
   }
 }
 
+async function exerciseLegacyStorageUpgrade() {
+  const name = "sudoku-legacy-storage-" + crypto.randomUUID();
+  const request = indexedDB.open(name, 1);
+  request.onupgradeneeded = () => {
+    request.result.createObjectStore("sessions", { keyPath: "id" });
+    request.result.createObjectStore("meta");
+  };
+  const legacy = await new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  let legacyClosed = false;
+  legacy.onversionchange = () => { legacyClosed = true; legacy.close(); };
+  let storage;
+  try {
+    const source = withBranches();
+    await new Promise((resolve, reject) => {
+      const tx = legacy.transaction(["sessions", "meta"], "readwrite");
+      tx.oncomplete = resolve;
+      tx.onabort = () => reject(tx.error);
+      tx.objectStore("sessions").put(source);
+      tx.objectStore("meta").put(source.id, "active");
+    });
+    storage = await openStorage(indexedDB, name);
+    assert(legacyClosed, "升級讓不支援清空檢查的舊連線關閉");
+    const upgraded = await storage.load();
+    eq(upgraded.activeId, source.id, "升級保留目前題目");
+    eq(upgraded.historyCleared, false, "升級本身不會清空歷史");
+    checkRoundTrip(source, upgraded.sessions[0]);
+  } finally {
+    legacy.close();
+    storage?.close();
+    indexedDB.deleteDatabase(name);
+  }
+}
+
 const doc = () => frame.contentDocument;
 const get = selector => doc().querySelector(selector);
 function click(selector) {
@@ -125,8 +164,14 @@ const formSubmit = () => get("#dialog-form").requestSubmit(get("#dialog-form [ty
 const hasLabel = (i, label) => get(cell(i)).getAttribute("aria-label").includes(label);
 
 async function loadFrame() {
+  appMarkup ??= await (await fetch(appUrl)).text();
+  // Run even the destructive UI tests against a separate database on the current origin.
+  const useTestDatabase = `<base href="${appUrl.href}"><script>
+    const openIdb = indexedDB.open.bind(indexedDB);
+    indexedDB.open = (name, ...args) => openIdb(name === "my-sudoku-editor" ? ${JSON.stringify(testDb)} : name, ...args);
+  </script>`;
   const loaded = new Promise(resolve => frame.addEventListener("load", resolve, { once: true }));
-  frame.src = "../index.html";
+  frame.srcdoc = appMarkup.replace("<head>", "<head>" + useTestDatabase);
   await loaded;
   await until(() => get("#step-count")?.textContent.includes("小步"), "遊戲載入");
 }
@@ -256,6 +301,217 @@ async function exerciseCandidateFill() {
   assert(!hasLabel(3, "候選"), "復原回到中央候選為空的狀態");
   key("a", "KeyA");
   assert(hasLabel(3, "候選 2、6"), "A 快捷鍵使用相同的補齊規則");
+}
+
+async function exerciseCandidatePruning() {
+  await loadFrame();
+  await openPuzzle(EXAMPLE);
+  click('[data-display="notes"]');
+  click(tool("corner"));
+  click(cell(2));
+  pressDigit(5);
+  click(tool("center"));
+  pressDigit(5);
+  pressDigit(2);
+  click(cell(3));
+  pressDigit(7);
+  assert(hasLabel(2, "候選 2、5，角落 5") && hasLabel(3, "候選 7"), "清理前有兩格包含不合法候選");
+  const steps = Number(stepCount().split(" /")[0]);
+  click(action("prune-candidates"));
+  assert(hasLabel(2, "候選 2，角落 5"), "保留合法中央候選及角落筆記");
+  assert(!hasLabel(3, "候選") && !hasLabel(5, "候選"), "跨格移除，原本空白的中央候選仍留空");
+  const total = steps + 1;
+  eq(stepCount(), `${total} / ${total} 小步`, "全盤清理只算一個小步");
+  click(action("prune-candidates"));
+  eq(stepCount(), `${total} / ${total} 小步`, "沒有需要清理的候選時不新增小步");
+  assert(text("#feedback").includes("沒有需要刪除"), "無變更時提供提示");
+  click(action("undo"));
+  assert(hasLabel(2, "候選 2、5，角落 5") && hasLabel(3, "候選 7"), "一次復原所有消去");
+  click(action("redo"));
+  const storage = await openStorage(indexedDB, testDb);
+  try {
+    const snapshot = await storage.load();
+    const saved = snapshot.sessions.find(item => item.id === snapshot.activeId);
+    eq(activePath(saved).cursor, total, "清理與重做已寫入資料庫");
+  } finally { storage.close(); }
+  await loadFrame();
+  eq(stepCount(), `${total} / ${total} 小步`, "重新整理仍保留清理步驟");
+  assert(hasLabel(2, "候選 2，角落 5") && !hasLabel(3, "候選"), "重新整理後還原清理後的盤面");
+}
+
+async function exerciseColorShortcuts() {
+  await loadFrame();
+  await openPuzzle(EMPTY_PUZZLE);
+  click(cell(2));
+  click(tool("color"));
+  const swatches = [...doc().querySelectorAll("#palette button")];
+  eq(swatches.map(node => node.querySelector("kbd").textContent), ["1", "2", "3", "4", "5", "6", "7", "8", "9"], "九色色票標示數字鍵");
+  pressDigit(7);
+  key("8", "Numpad8");
+  click('[data-color="gray"]');
+  assert(hasLabel(2, "整格染色 粉紅、青綠、灰"), "數字鍵、小鍵盤和色票都能染色");
+  pressDigit(7);
+  assert(hasLabel(2, "整格染色 青綠、灰"), "再按同一個數字移除該色");
+  assert(!get(`${cell(2)} .value`), "染色數字鍵不會填入大數字");
+
+  click(tool("center"));
+  pressDigit(2);
+  click('[data-display="grid"]');
+  click(tool("color"));
+  click('[data-color-target="candidate"]');
+  assert(get("#digits").hidden, "個別候選染色使用數字色票");
+  key("2", "Digit2", { altKey: true });
+  pressDigit(9);
+  assert(hasLabel(2, "候選 2 染色 灰"), "Alt / Option 選取候選，數字鍵套用色票");
+  assert(hasLabel(2, "整格染色 青綠、灰"), "個別候選色獨立於整格色");
+  click(action("undo"));
+  assert(!hasLabel(2, "候選 2 染色"), "鍵盤染色可復原");
+}
+
+async function puzzleImage(puzzle, { dark = false, grid = true, format = "image/png" } = {}) {
+  const canvas = document.createElement("canvas");
+  canvas.width = 555;
+  canvas.height = 633;
+  const ctx = canvas.getContext("2d");
+  const background = ctx.createLinearGradient(0, 0, 555, 633);
+  background.addColorStop(0, dark ? "#181b25" : "#ffffff");
+  background.addColorStop(1, dark ? "#363849" : "#c7bbab");
+  ctx.fillStyle = background;
+  ctx.fillRect(0, 0, 555, 633);
+  ctx.fillStyle = dark ? "#f7f7ff" : "#202223";
+  ctx.font = dark ? "600 34px 'Gill Sans', sans-serif" : "32px 'Palatino', serif";
+  ctx.fillText("Sudoku No. 42", 46, 57);
+  const x = 55, y = 104, size = 48;
+  if (grid) {
+    ctx.strokeStyle = ctx.fillStyle;
+    for (let i = 0; i <= 9; i++) {
+      ctx.lineWidth = i % 3 ? 1 : 4;
+      ctx.beginPath();
+      ctx.moveTo(x + i * size, y);
+      ctx.lineTo(x + i * size, y + 9 * size);
+      ctx.moveTo(x, y + i * size);
+      ctx.lineTo(x + 9 * size, y + i * size);
+      ctx.stroke();
+    }
+  }
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  Array.from(puzzle).forEach((digit, i) => {
+    if (digit !== "0") ctx.fillText(digit, x + ((i % 9) + 0.5) * size, y + (Math.floor(i / 9) + 0.5) * size);
+  });
+  return new Promise(resolve => canvas.toBlob(resolve, format, 0.82));
+}
+
+async function exerciseImageImport() {
+  await loadFrame();
+  await openPuzzle(EMPTY_PUZZLE);
+  click(cell(0));
+  pressDigit(1);
+  const previous = stepCount();
+  const win = frame.contentWindow;
+  const transfer = blob => {
+    const data = new win.DataTransfer();
+    data.items.add(new win.File([blob], "test-puzzle", { type: blob.type }));
+    return data;
+  };
+  click(action("import"));
+  const importButton = [...get("#dialog-body").querySelectorAll("button")].find(node => node.textContent === "從圖片匯入");
+  importButton.click();
+  const file = get('#dialog-body input[type="file"]');
+  async function choose(blob) {
+    file.files = transfer(blob).files;
+    file.dispatchEvent(new win.Event("change", { bubbles: true }));
+  }
+  await choose(await puzzleImage(EXAMPLE, { grid: false }));
+  await until(() => !get("#dialog-error").hidden, "缺少格線的圖片可重新選檔");
+  assert(text("#dialog-error").includes("找不到完整"), "拒絕缺少格線的圖片");
+  assert(get("#dialog-actions [type=submit]").disabled, "辨識失敗無法送出");
+  eq(stepCount(), previous, "辨識失敗保留目前的解題進度");
+
+  const wrong = "6" + EXAMPLE.slice(1);
+  await choose(await puzzleImage(wrong, { format: "image/jpeg" }));
+  const fields = () => [...doc().querySelectorAll(".image-import-grid input")];
+  await until(() => fields().length === 81, "JPEG 棋盤轉成可編輯的 81 格");
+  const digits = () => fields().map(input => input.value || "0").join("");
+  eq(digits(), wrong, "辨識有頁邊、漸層背景及粗細格線的 JPEG");
+  assert(get("#dialog").scrollWidth <= get("#dialog").clientWidth + 1, "390px 的圖片校對視窗不橫向捲動");
+  assert(fields()[0].getAttribute("aria-invalid") === "true", "重複給定數字在校對時標記");
+  assert(get(".image-import-review canvas").width >= 400, "同時顯示裁好的原圖");
+  formSubmit();
+  await until(() => !get("#dialog-error").hidden, "校對未修正的衝突不能開題");
+  eq(stepCount(), previous, "校對時不改動舊盤面和歷史");
+  fields()[0].value = "5";
+  fields()[0].dispatchEvent(new win.Event("input", { bubbles: true }));
+  assert(fields()[0].getAttribute("aria-invalid") === "false", "修正後更新衝突提示");
+  formSubmit();
+  await until(() => !get("#dialog").open, "確認校對後開啟新題");
+  eq(stepCount(), "0 / 0 小步", "圖片匯入建立獨立的新題");
+  const boardDigits = () => Array.from({ length: 81 }, (_, i) => get(`${cell(i)} .value`)?.textContent ?? "0").join("");
+  eq(boardDigits(), EXAMPLE, "只匯入校對後的給定數字");
+
+  click(action("import"));
+  const dark = await puzzleImage(EXAMPLE, { dark: true });
+  get("#puzzle-input").dispatchEvent(new win.ClipboardEvent("paste", {
+    bubbles: true, cancelable: true, clipboardData: transfer(dark),
+  }));
+  await until(() => fields().length === 81, "直接貼上圖片進入校對");
+  eq(digits(), EXAMPLE, "辨識深色 PNG 圖片");
+
+  const empty = await puzzleImage(EMPTY_PUZZLE, { format: "image/webp" });
+  get('#dialog-body input[type="file"]').dispatchEvent(new win.ClipboardEvent("paste", {
+    bubbles: true, cancelable: true, clipboardData: transfer(empty),
+  }));
+  await until(() => fields().length === 81 && digits() === EMPTY_PUZZLE, "全空白圖片保留為 81 個空格");
+  click(`#dialog ${action("close-dialog")}`);
+  eq(boardDigits(), EXAMPLE, "取消校對保留目前題目");
+  await loadFrame();
+  eq(boardDigits(), EXAMPLE, "重新整理可還原圖片匯入的題目");
+}
+
+async function exerciseClearHistory() {
+  const stale = await openStorage(indexedDB, testDb);
+  try {
+    await importSession(serializeSession(completedFixture()), stale);
+    const ongoing = await importSession(serializeSession(withBranches()), stale);
+    await loadFrame();
+    const list = () => doc().querySelectorAll(".library-item");
+    const before = await stale.load();
+    eq(before.activeId, ongoing.id, "測試使用有封存分支的目前題目");
+    assert(before.sessions.some(item => item.completedAt), "測試涵蓋已完成紀錄");
+
+    click(action("library"));
+    eq(list().length, before.sessions.length, "題目歷史顯示所有紀錄");
+    click(action("delete-all-records"));
+    assert(text("#dialog-body").includes(`${before.sessions.length} 筆`), "提示將清除的紀錄數");
+    assert(text("#dialog-body").includes("目前題目"), "提示目前題目也會刪除");
+    eq(doc().activeElement.textContent, "取消", "確認視窗預設聚焦取消");
+    click(`#dialog ${action("library")}`);
+    eq(list().length, before.sessions.length, "取消後保留所有紀錄");
+    click(action("delete-all-records"));
+    formSubmit();
+    await until(() => !get("#dialog").open && text("#heading") === "編輯題目", "確認後回到空白建題");
+    eq(text("#draft-string"), EMPTY_PUZZLE, "空白建題沒有沿用剛刪除的 givens");
+    const cleared = await stale.load();
+    eq(cleared.sessions, [], "磁碟上已清空所有紀錄");
+    eq(cleared.activeId, undefined, "目前題目的指標一併清除");
+    assert(cleared.historyCleared, "留下空歷史狀態，避免重新載入時自動建立示範紀錄");
+
+    let staleError;
+    try { await stale.save(ongoing, true); } catch (error) { staleError = error; }
+    assert(staleError?.message.includes("重新整理"), "其他分頁的自動儲存無法復活已刪除的題目");
+    await loadFrame();
+    eq(text("#heading"), "編輯題目", "重新整理後仍顯示空白建題");
+    click(action("library"));
+    eq(list().length, 0, "重新整理後題目歷史仍空白");
+    assert(!get(action("delete-all-records")), "空資料庫沒有刪除全部按鈕");
+    click(`#dialog ${action("close-dialog")}`);
+    await openPuzzle(EXAMPLE);
+    click(action("library"));
+    eq(list().length, 1, "清空後可正常建立新的題目紀錄");
+    click(`#dialog ${action("close-dialog")}`);
+    await loadFrame();
+    eq(text("#heading"), "解題盤面", "清空後的新紀錄仍可保存並載入");
+  } finally { stale.close(); }
 }
 
 async function exerciseInterface() {
@@ -516,12 +772,19 @@ async function exerciseInterface() {
 async function runTests() {
   run.disabled = true;
   result.textContent = "執行中…";
+  if (testDb) indexedDB.deleteDatabase(testDb);
+  testDb = `sudoku-browser-${crypto.randomUUID()}`;
   const lines = [];
   for (const [name, test] of [
     ["空白 IndexedDB 完整往返｜逐路徑、逐盤面與逐步比較", exerciseEmptyDatabase],
+    ["IndexedDB 升級｜關閉舊版連線並保留歷史", exerciseLegacyStorageUpgrade],
     ["滑鼠與觸控｜沿路徑選取、Shift 加選與點空白清除高亮", exerciseSelection],
     ["補齊未填候選｜中央空白、角落筆記、復原與快捷鍵", exerciseCandidateFill],
+    ["刪除不合法候選｜全盤一小步、復原重做與保存", exerciseCandidatePruning],
+    ["九色色票｜數字鍵、整格與個別候選染色", exerciseColorShortcuts],
+    ["圖片匯入｜JPEG、深色 PNG、空白格、貼上、校對、拒絕錯誤與保存", exerciseImageImport],
     ["手機寬度互動｜輸入、染色、高亮、方向鍵、大步、預覽與 SDN 匯入匯出", exerciseInterface],
+    ["刪除全部解題紀錄｜取消、清空、阻擋舊分頁與重新開題", exerciseClearHistory],
   ]) {
     try { await test(); lines.push("PASS  " + name); }
     catch (error) { lines.push("FAIL  " + name + "\n" + (error.stack ?? error.message)); }

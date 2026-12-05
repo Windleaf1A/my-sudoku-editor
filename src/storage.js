@@ -5,7 +5,7 @@ import { decodeSdn, detectFormat } from "./sdn.js";
 
 const SOURCES = ["manual", "auto-elimination", "auto-fill"];
 const ACTIONS = ["place", "clear-value", "corner", "clear-corner", "candidate", "clear-candidate",
-  "auto-fill", "color", "clear-color", "clear-all-colors"];
+  "auto-fill", "prune-candidates", "color", "clear-color", "clear-all-colors"];
 const EVENTS = ["transaction", "fork", "undo", "redo", "complete", "checkpoint-create",
   "checkpoint-edit", "checkpoint-remove", "timer-pause", "timer-resume"];
 const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -268,21 +268,37 @@ function requestResult(request) {
 
 export async function openStorage(factory = globalThis.indexedDB, name = "my-sudoku-editor") {
   if (!factory) throw new Error("瀏覽器未提供 IndexedDB。");
-  const request = factory.open(name, 1);
-  request.onupgradeneeded = () => {
+  // Close legacy connections before they can write without the history reset check.
+  const request = factory.open(name, 2);
+  request.onupgradeneeded = event => {
+    if (event.oldVersion !== 0) return;
     request.result.createObjectStore("sessions", { keyPath: "id" });
     request.result.createObjectStore("meta");
   };
   const db = await requestResult(request);
   db.onversionchange = () => db.close();
   let pending = Promise.resolve();
-  const write = (names, operation) => {
-    const result = pending.then(() => new Promise((resolve, reject) => {
-      const tx = db.transaction(names, "readwrite");
+  // Records held by this connection belong to the generation it first observed.
+  let history;
+  const observeHistory = reset => (history ??= { reset }).reset;
+  const write = operation => {
+    const expected = history;
+    // Queue transactions in IndexedDB immediately so rapid edits aren't waiting in JavaScript on reload.
+    const result = new Promise((resolve, reject) => {
+      const tx = db.transaction(["sessions", "meta"], "readwrite");
+      const meta = tx.objectStore("meta");
+      const current = meta.get("historyReset");
+      let stale = false;
       tx.oncomplete = () => resolve();
-      tx.onabort = () => reject(tx.error ?? new Error("儲存交易中斷。"));
-      operation(tx);
-    }));
+      tx.onabort = () => reject(stale ? new Error("題目歷史已清除，請重新整理此分頁。") : tx.error ?? new Error("儲存交易中斷。"));
+      current.onsuccess = () => {
+        // A tab with an older board must not save it back after another tab clears the library.
+        if ((expected ? expected.reset : observeHistory(current.result)) !== current.result) {
+          stale = true;
+          tx.abort();
+        } else operation(tx.objectStore("sessions"), meta);
+      };
+    });
     pending = result.catch(() => {});
     return result;
   };
@@ -291,24 +307,25 @@ export async function openStorage(factory = globalThis.indexedDB, name = "my-sud
     async load() {
       await pending;
       const tx = db.transaction(["sessions", "meta"]);
-      const [sessions, activeId] = await Promise.all([
+      const meta = tx.objectStore("meta");
+      const [sessions, activeId, reset] = await Promise.all([
         requestResult(tx.objectStore("sessions").getAll()),
-        requestResult(tx.objectStore("meta").get("active")),
+        requestResult(meta.get("active")),
+        requestResult(meta.get("historyReset")),
       ]);
-      return { sessions: sessions.map(migrateSession), activeId };
+      observeHistory(reset);
+      return { sessions: sessions.map(migrateSession), activeId, historyCleared: reset !== undefined };
     },
     save(session, makeActive = false) {
       const snapshot = structuredClone(session);
-      const names = makeActive ? ["sessions", "meta"] : ["sessions"];
-      return write(names, tx => {
-        tx.objectStore("sessions").put(snapshot);
-        if (makeActive) tx.objectStore("meta").put(snapshot.id, "active");
+      return write((sessions, meta) => {
+        sessions.put(snapshot);
+        if (makeActive) meta.put(snapshot.id, "active");
       });
     },
     remove(id, fallbackId) {
-      return write(["sessions", "meta"], tx => {
-        tx.objectStore("sessions").delete(id);
-        const meta = tx.objectStore("meta");
+      return write((sessions, meta) => {
+        sessions.delete(id);
         const active = meta.get("active");
         active.onsuccess = () => {
           if (active.result !== id) return;
@@ -316,6 +333,15 @@ export async function openStorage(factory = globalThis.indexedDB, name = "my-sud
           else meta.delete("active");
         };
       });
+    },
+    async clearAll() {
+      const reset = newId();
+      await write((sessions, meta) => {
+        sessions.clear();
+        meta.delete("active");
+        meta.put(reset, "historyReset");
+      });
+      history = { reset };
     },
   };
 }

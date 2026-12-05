@@ -106,6 +106,7 @@
           <h2>候選操作</h2>
           <div class="button-row">
             <button type="button" data-action="fill" class="soft">補齊未填候選 <kbd>A</kbd></button>
+            <button type="button" data-action="prune-candidates" class="soft">刪除不合法候選</button>
             <button type="button" data-action="recalculate">全部重算</button>
           </div>
         </section>
@@ -137,7 +138,7 @@
           <output id="draft-string" class="puzzle-string"></output>
           <div class="button-row">
             <button type="button" data-action="start" class="primary">開始解題</button>
-            <button type="button" data-action="cancel-editor">取消編輯</button>
+            <button type="button" id="cancel-editor" data-action="cancel-editor">取消編輯</button>
           </div>
         </section>
 

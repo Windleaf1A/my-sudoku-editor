@@ -5,19 +5,19 @@
 // auto-filled candidates, colors dropped with removed candidates) and branches
 // are recomputed by replaying the actions through the same reducer.
 // See docs/sdn.md for the grammar.
-import { COLOR_IDS, DIGITS, fieldEqual, parsePuzzle, transact } from "./board.js";
+import { COLORS, DIGITS, fieldEqual, parsePuzzle, transact } from "./board.js";
 import { activePath, audit, boardAt, changeCheckpoint, commit, createSession, moveCursor } from "./history.js";
 import { TOOLS } from "./view.js";
 
 export const SDN_VERSION = 1;
-export const RULES_VERSION = 2;
+export const RULES_VERSION = 4;
 export const SDN_LIMITS = { bodyChars: 2_000_000, tokens: 200_000, textChars: 10_000 };
 const BEGIN = "@SDN1";
 const BEGIN_PACKED = "@SDN1Z";
 const END = "@END";
 const UNIT = 100; // time tokens count tenths of a second
 
-const LETTER = { red: "r", blue: "b", green: "g", yellow: "y", purple: "p", orange: "o" };
+const LETTER = Object.fromEntries(Object.entries(COLORS).map(([id, { code }]) => [id, code]));
 const COLOR_OF = Object.fromEntries(Object.entries(LETTER).map(([id, letter]) => [letter, id]));
 const REASON = { manual: "m", review: "r", background: "b", editor: "e", "switch-session": "s", return: "t" };
 const REASON_OF = Object.fromEntries(Object.entries(REASON).map(([reason, letter]) => [letter, reason]));
@@ -28,6 +28,11 @@ const FILL_ACTIONS = {
   FA: { kind: "auto-fill", all: true },
   FB: { kind: "auto-fill" },
 };
+function operationVersion(op, color) {
+  if (op === "FP") return 4;
+  if (op === "FB") return 2;
+  return COLORS[color]?.sdnVersion ?? 1;
+}
 
 const fail = message => { throw new Error(`SDN 格式錯誤：${message}。`); };
 const rc = i => `${Math.floor(i / 9) + 1}${i % 9 + 1}`;
@@ -141,6 +146,8 @@ export function operationFor(before, step) {
       }
       throw new Error("填候選步驟無法重現");
     }
+    case "prune-candidates":
+      return { op: "FP", action: { kind: "prune-candidates" } };
     case "clear-all-colors":
       return { op: "QX", action: { kind: "clear-all-colors" } };
     case "color":
@@ -221,7 +228,7 @@ export function encodeSdnLines(session, { exportedAt = new Date().toISOString(),
       if (ae === undefined) ae = initialAe = on && off ? undefined : on;
       else if (!(ae ? on : off)) flip = true;
     } else if (!matches(true)) throw new Error(`第 ${index} 步無法由操作重現`);
-    return { op, flip };
+    return { op, flip, version: operationVersion(op, action.color) };
   };
 
   for (const event of session.auditLog) {
@@ -236,10 +243,10 @@ export function encodeSdnLines(session, { exportedAt = new Date().toISOString(),
         continue;
       case "transaction": {
         if (p !== active || event.historyIndex !== cursors[p] + 1) throw new Error("操作日誌與目前路徑不一致，無法編碼");
-        const { op, flip } = opFor(session.paths[p], event.historyIndex);
+        const { op, flip, version } = opFor(session.paths[p], event.historyIndex);
         timeTo(event.elapsedMs, event.timestamp);
         if (flip) { ae = !ae; line.push(`S{ae=${ae ? 1 : 0}}`); }
-        if (op === "FB") rulesVersion = RULES_VERSION;
+        rulesVersion = Math.max(rulesVersion, version);
         line.push(op);
         cursors[p] = event.historyIndex;
         break;
@@ -488,7 +495,7 @@ function tokenize(body) {
         break;
       }
       case "F": {
-        const suffix = peek() === "A" || peek() === "B" ? body[pos++] : "";
+        const suffix = ["A", "B", "P"].includes(peek()) ? body[pos++] : "";
         token = { type: "op", op: "F" + suffix };
         break;
       }
@@ -557,6 +564,7 @@ function actionFor(token) {
     case "F":
     case "FB":
     case "FA": return FILL_ACTIONS[token.op];
+    case "FP": return { kind: "prune-candidates" };
     case "QX": return { kind: "clear-all-colors" };
     case "Q": return token.mode === "0" ? { kind: "clear-color", target: "cell", cells: token.targets }
       : { kind: "color", target: "cell", cells: token.targets, color: token.color };
@@ -574,6 +582,7 @@ function canonicalOp(token) {
     case "V": return `V${rc(token.i)}${token.digit}`;
     case "C":
     case "K": return token.mode === "0" ? `${token.op}0${cells(token.cells)}` : `${token.op}${token.mode}${token.digit}${cells(token.cells)}`;
+    case "FP": return "FP";
     case "QX": return "QX";
     case "Q": return token.mode === "0" ? `Q0${cells(token.targets)}` : `Q${token.mode}${LETTER[token.color]}${cells(token.targets)}`;
     case "W": return token.mode === "0" ? `W0${marks(token.targets)}` : `W${token.mode}${LETTER[token.color]}${marks(token.targets)}`;
@@ -625,7 +634,9 @@ export function decodeSdnBody(body) {
   if (values.pal !== undefined) warnings.push("此版本使用內建色票，略過 pal");
   if (!values.t) fail("標頭缺少開始時間 t");
   const rulesVersion = Number(values.rv ?? 1);
-  if (rulesVersion !== 1 && rulesVersion !== RULES_VERSION) fail(`不支援規則版本 rv=${values.rv}`);
+  if (!Number.isInteger(rulesVersion) || rulesVersion < 1 || rulesVersion > RULES_VERSION) {
+    fail(`不支援規則版本 rv=${values.rv}`);
+  }
   if (!["0", "1", undefined].includes(values.ae)) fail("標頭 ae 必須是 0 或 1");
   const startedAt = parseCompactTime(values.t);
   const display = DISPLAY_OF[values.dm ?? "n"];
@@ -651,7 +662,8 @@ export function decodeSdnBody(body) {
       case "time": e += token.elapsed; w += token.elapsed; break;
       case "wall": w += token.amount; break;
       case "op": {
-        if (token.op === "FB" && rulesVersion === 1) fail(`${at(token)} 需要規則版本 2`);
+        const requiredVersion = operationVersion(token.op, token.color);
+        if (requiredVersion > rulesVersion) fail(`${at(token)} 需要規則版本 ${requiredVersion}`);
         const path = activePath(session);
         const before = boardAt(session, path);
         let changed;
