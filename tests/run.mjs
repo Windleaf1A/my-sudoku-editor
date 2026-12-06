@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { boardString, candidateText, COLOR_IDS, EMPTY_PUZZLE, EXAMPLE, findConflicts, getPeers, initialBoard, isSolved,
   legalCandidates, parsePuzzle, transact } from "../src/board.js";
 import { activePath, audit, boardAt, changeCheckpoint, commit, createClock, createSession, moveCursor, reviewIndex,
-  SCHEMA_VERSION } from "../src/history.js";
+  SCHEMA_VERSION, sessionOnActivePath } from "../src/history.js";
 import { deserializeSession, importRecord, importSession, serializeSession } from "../src/storage.js";
 import { canonicalize, crc32, decodeSdn, detectFormat, encodeSdn, encodeSdnText, SDN_LIMITS } from "../src/sdn.js";
 import { cellsAlongSegment, digitFromKey, effectiveTool, fillColors, highlightEdges, highlightGroups, moveIndex, normalDigitIntent, selectAll,
@@ -516,6 +516,73 @@ function resign(text, edit) {
   const changed = edit(body);
   return `@SDN1${changed}#${crc32(changed)}@END`;
 }
+
+test("active-path export keeps inherited steps and notes, redo, and time but omits archived branches", async () => {
+  const source = withBranches();
+  source.name = "只分享目前路徑";
+  const root = source.paths[0];
+  const parent = activePath(source);
+  let ms = 12_000;
+  const tick = () => new Date(Date.parse(START) + (ms += 100)).toISOString();
+  const note = (path, index, text) => {
+    const at = tick();
+    changeCheckpoint(source, cp(text, "多行\n紀錄"), ms, at, index, path.id);
+  };
+  const move = direction => {
+    const at = tick();
+    assert.ok(moveCursor(source, direction, ms, at));
+  };
+  const add = action => {
+    const at = tick();
+    assert.ok(commit(source, action, ms, at));
+  };
+
+  note(root, 1, "封存後才修改，略過");
+  note(parent, 1, "分岔前繼承的筆記");
+  for (let i = parent.cursor; i > 3; i--) move(-1);
+  add({ kind: "candidate", cells: [5], digit: 2 });
+  note(parent, 1, "第二次封存後才修改，略過");
+  const path = activePath(source);
+  note(path, 4, "目前路徑的大步");
+  const timerAt = tick();
+  audit(source, "timer-pause", ms, { reason: "manual" }, timerAt);
+  add({ kind: "place", cells: [2], digit: 5 });
+  move(-1);
+  const unchanged = structuredClone(source);
+
+  const main = sessionOnActivePath(source);
+  assert.equal(main.name, source.name);
+  assert.equal(main.elapsedMs, source.elapsedMs);
+  assert.deepEqual(main.paths, [{ ...path, parentPathId: null, forkIndex: null }]);
+  assert.deepEqual(main.paths[0].checkpoints.map(point => point.title), ["分岔前繼承的筆記", "目前路徑的大步"]);
+  assert.ok(main.auditLog.every(event => event.type !== "fork" && (!event.pathId || event.pathId === path.id)));
+  assert.ok(main.auditLog.some(event => event.type === "timer-pause" && event.timestamp === timerAt));
+  assert.equal(main.auditLog.at(-1).type, "undo");
+  assert.equal(main.auditLog.at(-1).historyIndex, path.cursor);
+  assert.ok(!JSON.stringify(main).includes("略過"));
+  assert.deepEqual(deserializeSession(serializeSession(main)), main);
+  assertSameSolve((await decodeSdn(encodeSdnText(main))).session, main);
+  const packed = (await decodeSdn(await encodeSdn(main, { packed: true }))).session;
+  assertSameSolve(packed, main);
+  assert.ok(moveCursor(packed, 1, packed.elapsedMs), "the exported redo is still usable");
+  assert.deepEqual(boardAt(packed), boardAt(source, path, path.cursor + 1));
+  assert.deepEqual(source, unchanged, "the original record still has all branches");
+  assert.equal(sessionOnActivePath(main), main, "a single-path session needs no transformation");
+});
+
+test("active-path export preserves completion after a fork", async () => {
+  const source = createSession("0" + SOLVED.slice(1), undefined, START);
+  commit(source, { kind: "place", cells: [0], digit: 2 }, 100, "2026-12-04T00:00:00.100Z");
+  moveCursor(source, -1, 200, "2026-12-04T00:00:00.200Z");
+  commit(source, { kind: "place", cells: [0], digit: 5 }, 300, "2026-12-04T00:00:00.300Z");
+  const main = sessionOnActivePath(source);
+  assert.equal(main.paths[0].steps.length, 1);
+  assert.equal(main.completedAt, source.completedAt);
+  assert.equal(main.completedElapsedMs, 300);
+  assert.deepEqual(main.auditLog.map(event => event.type), ["transaction", "complete"]);
+  assert.deepEqual(deserializeSession(serializeSession(main)), main);
+  assertSameSolve((await decodeSdn(encodeSdnText(main))).session, main);
+});
 
 test("puzzle names round-trip through JSON and SDN and are optional for legacy records", async () => {
   const name = "十二月 {進階}; A=1 | 100% 🧩";

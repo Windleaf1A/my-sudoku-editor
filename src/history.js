@@ -41,6 +41,46 @@ export function createSession(input, settings = DEFAULT_SETTINGS, startedAt = no
 
 export const activePath = session => session.paths.find(path => path.id === session.activePathId);
 
+export function sessionOnActivePath(session) {
+  if (session.paths.length === 1) return session;
+  const path = activePath(session);
+  const pathsById = new Map(session.paths.map(item => [item.id, item]));
+  const keptUntil = new Map();
+  let limit = path.steps.length;
+  for (let branch = path; branch; branch = pathsById.get(branch.parentPathId)) {
+    keptUntil.set(branch.id, limit);
+    if (branch.parentPathId !== null) limit = Math.min(limit, branch.forkIndex);
+  }
+
+  const auditLog = [];
+  let cursor = 0;
+  let lastStep = 0;
+  for (const event of session.auditLog) {
+    const { type, pathId, historyIndex } = event;
+    if (type === "fork") {
+      // Notes on a parent only carry over as they were when its kept child forked.
+      if (keptUntil.has(event.to)) keptUntil.delete(event.from);
+      continue;
+    }
+    if (type === "timer-pause" || type === "timer-resume") {
+      auditLog.push(event);
+      continue;
+    }
+    if (!keptUntil.has(pathId) || historyIndex > keptUntil.get(pathId)) continue;
+    if (type === "transaction") {
+      if (path.steps[historyIndex - 1]?.id !== event.stepId) continue;
+      cursor = lastStep = historyIndex;
+    } else if (type === "undo" || type === "redo") {
+      // Moving between omitted steps does not move the cursor on the exported path.
+      if (historyIndex !== cursor + (type === "undo" ? -1 : 1) || historyIndex > lastStep) continue;
+      cursor = historyIndex;
+    }
+    auditLog.push({ ...event, pathId: path.id });
+  }
+
+  return { ...session, paths: [{ ...path, parentPathId: null, forkIndex: null }], auditLog };
+}
+
 export function applyChanges(board, changes) {
   const next = board.slice();
   for (const { cellIndex, field, after } of changes) {

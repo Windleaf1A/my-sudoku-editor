@@ -712,6 +712,71 @@ async function exercisePuzzleNaming() {
   } finally { storage.close(); }
 }
 
+async function exerciseActivePathExport() {
+  const originalStorage = await openStorage(indexedDB, testDb);
+  const name = `sudoku-main-only-${crypto.randomUUID()}`;
+  const newStorage = await openStorage(indexedDB, name);
+  try {
+    const fixture = withBranches();
+    fixture.name = "主幹分享測試";
+    const source = await importSession(serializeSession(fixture), originalStorage);
+    const main = activePath(source);
+    await loadFrame();
+    click(`#history-panel ${action("review")}`);
+    const win = frame.contentWindow;
+    const select = get("#review-path");
+    select.value = source.paths[0].id;
+    select.dispatchEvent(new win.Event("change", { bubbles: true }));
+    assert(select.value !== main.id, "在封存路徑覆盤時測試匯出");
+
+    let textCopy;
+    let file;
+    Object.defineProperty(win.navigator, "clipboard", { configurable: true, value: { writeText: async value => { textCopy = value; } } });
+    const createURL = win.URL.createObjectURL;
+    win.URL.createObjectURL = blob => { file = blob; return createURL.call(win.URL, blob); };
+    doc().addEventListener("click", event => {
+      if (event.target.matches("a[download]")) event.preventDefault();
+    });
+    for (const [id, format] of [
+      ["copy-sdn", "sdn-packed"], ["copy-sdn-text", "sdn"], ["download-sdn", "sdn-packed"],
+      ["copy-session-json", "json"], ["download-session-json", "json"],
+    ]) {
+      textCopy = undefined;
+      file = undefined;
+      click(action("exports"));
+      const option = get("#export-active-path-only");
+      assert(!option.checked, "預設保留所有分支");
+      click("#export-active-path-only");
+      click(action(id));
+      await until(() => (textCopy || file) && !get("#dialog").open, `完成主幹匯出 ${id}`);
+      const record = await importRecord(textCopy ?? await file.text(), newStorage);
+      eq(record.format, format, `保留匯出格式 ${id}`);
+      const restored = record.session;
+      eq(restored.paths.length, 1, `回匯只有一條路徑 ${id}`);
+      eq(restored.name, source.name, "匯入保留題名");
+      const path = activePath(restored);
+      eq(path.cursor, main.cursor, "保留目前解題進度");
+      eq(path.steps.length, main.steps.length, "保留同一路徑的重做步驟");
+      eq(path.checkpoints.map(point => point.title), main.checkpoints.map(point => point.title), "匯入保留主幹大步");
+      for (let index = 0; index <= main.steps.length; index++) {
+        eq(boardAt(restored, path, index), boardAt(source, main, index), `比對主幹第 ${index} 步`);
+      }
+    }
+
+    textCopy = undefined;
+    click(action("exports"));
+    click(action("copy-session-json"));
+    await until(() => textCopy && !get("#dialog").open, "預設仍可匯出完整紀錄");
+    eq(deserializeSession(textCopy), source, "完整匯出仍保有封存路徑與原始歷史");
+    const saved = await originalStorage.load();
+    eq(saved.sessions.find(item => item.id === source.id), source, "兩種匯出範圍都不會改動本機紀錄");
+  } finally {
+    originalStorage.close();
+    newStorage.close();
+    indexedDB.deleteDatabase(name);
+  }
+}
+
 async function exerciseInterface() {
   await loadFrame();
   assert(doc().documentElement.scrollWidth <= frame.clientWidth + 1, "390px 不出現橫向捲動");
@@ -990,6 +1055,7 @@ async function runTests() {
     ["覆盤暫編｜封存分支、復原重做、計時與已完成紀錄", exerciseReviewEditing],
     ["大步管理｜覆盤新增、在暫編更改、刪除與保存", exerciseCheckpointManagement],
     ["題目名稱｜匯入新題、盤面更名、題目歷史與重新載入", exercisePuzzleNaming],
+    ["只匯出主幹｜五種匯出方式、回匯與原始分支保留", exerciseActivePathExport],
     ["手機寬度互動｜輸入、染色、高亮、方向鍵、大步、預覽與 SDN 匯入匯出", exerciseInterface],
     ["刪除全部解題紀錄｜取消、清空、阻擋舊分頁與重新開題", exerciseClearHistory],
   ]) {

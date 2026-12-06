@@ -1,7 +1,7 @@
 import { DIGITS, COLORS, COLOR_IDS, EXAMPLE, EMPTY_PUZZLE, boardString, candidateText, coordinate, findConflicts,
   initialBoard, parsePuzzle, transact } from "./board.js";
 import { activePath, audit, boardAt, changeCheckpoint, commit, createClock, createSession, moveCursor, parsePuzzleName,
-  PUZZLE_NAME_LIMIT, reviewIndex } from "./history.js";
+  PUZZLE_NAME_LIMIT, reviewIndex, sessionOnActivePath } from "./history.js";
 import { importRecord, openStorage, serializeSession, sessionSummary } from "./storage.js";
 import { detectFormat, encodeSdn } from "./sdn.js";
 import { $, button, cellsAlongSegment, clearSelection, dateString, digitFromKey, effectiveTool, element, initBoard, isCandidateColor, moveIndex, normalDigitIntent,
@@ -866,15 +866,21 @@ async function importText(text) {
 }
 
 function openExports() {
+  const activeOnly = element("input");
+  activeOnly.type = "checkbox";
+  activeOnly.id = "export-active-path-only";
+  const scope = element("label");
+  scope.append(activeOnly, document.createTextNode(" 只匯出主幹（目前解題路徑）"));
   const backups = element("div", undefined, "button-row");
   backups.append(button("下載 Session JSON", { action: "download-session-json" }),
     button("複製 Session JSON", { action: "copy-session-json" }));
   openDialog("複製與匯出", [
-    element("p", "解題過程字串包含完整步驟、時間、大步與封存分支，可在另一個瀏覽器匯入並覆盤。", "hint"),
+    scope,
+    element("p", "此選項適用於下方的解題過程字串、.sdn 檔和 Session JSON。", "hint"),
     button("複製解題過程字串", { action: "copy-sdn" }, "primary"),
     button("下載 .sdn 檔", { action: "download-sdn" }),
     button("複製可讀版", { action: "copy-sdn-text" }),
-    element("p", "Session JSON 備份保留完整盤面、分支和毫秒時間。", "hint"),
+    element("p", "Session JSON 備份保留完整盤面和毫秒時間。", "hint"),
     backups,
     element("p", "以下格式只包含目前盤面，無法還原解題歷史。", "hint"),
     button("複製原始題目字串", { action: "copy-puzzle" }),
@@ -883,8 +889,13 @@ function openExports() {
   ]);
 }
 
+function sessionForExport() {
+  const source = { ...session, elapsedMs: elapsed() };
+  return $("export-active-path-only")?.checked ? sessionOnActivePath(source) : source;
+}
+
 function exportSdn(packed) {
-  return encodeSdn(session, { packed, elapsedMs: elapsed() });
+  return encodeSdn(sessionForExport(), { packed });
 }
 
 const pad = n => String(n).padStart(2, "0");
@@ -894,7 +905,7 @@ function exportFileName(extension, date = new Date()) {
 }
 
 function exportSessionJson() {
-  return serializeSession({ ...session, elapsedMs: elapsed() });
+  return serializeSession(sessionForExport());
 }
 
 function downloadRecord(text, extension, type, label) {
