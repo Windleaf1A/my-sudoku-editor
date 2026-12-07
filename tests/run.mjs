@@ -5,6 +5,7 @@ import { activePath, audit, boardAt, changeCheckpoint, commit, createClock, crea
   SCHEMA_VERSION, sessionOnActivePath } from "../src/history.js";
 import { deserializeSession, importRecord, importSession, serializeSession } from "../src/storage.js";
 import { canonicalize, crc32, decodeSdn, detectFormat, encodeSdn, encodeSdnText, SDN_LIMITS } from "../src/sdn.js";
+import { countSolutions } from "../src/solution-check.js";
 import { cellsAlongSegment, digitFromKey, effectiveTool, fillColors, highlightEdges, highlightGroups, moveIndex, normalDigitIntent, selectAll,
   selectCell, viewFor } from "../src/view.js";
 import { completedFixture, longSolve, SOLVED, START, withBranches } from "./fixtures.js";
@@ -14,6 +15,18 @@ const test = (name, fn) => tests.push([name, fn]);
 const cp = (title = "", description = "") => ({ title, description });
 const cellColor = (cells, color) => ({ kind: "color", target: "cell", cells, color });
 const markColor = (i, digit, color) => ({ kind: "color", target: "candidate", candidates: [{ i, digit }], color });
+
+test("solution counts distinguish conflicts, impossible guesses, unique and multiple solutions", () => {
+  assert.equal(countSolutions(EMPTY_PUZZLE), 2);
+  assert.equal(countSolutions(EXAMPLE), 1);
+  assert.equal(countSolutions(SOLVED), 1);
+  assert.equal(countSolutions("5" + "5" + EXAMPLE.slice(2)), 0);
+
+  const wrongGuess = EXAMPLE.slice(0, 2) + "2" + EXAMPLE.slice(3);
+  assert.equal(findConflicts(initialBoard(wrongGuess)).size, 0, "a locally legal guess can still make the puzzle unsolvable");
+  assert.equal(countSolutions(wrongGuess), 0);
+  assert.throws(() => countSolutions(EXAMPLE.slice(1)), /81 格/);
+});
 
 test("validates puzzle length, characters, and conflicting givens", () => {
   assert.equal(parsePuzzle(EXAMPLE.replaceAll("0", ".").replace(/(.{9})/g, "$1\n")), EXAMPLE);

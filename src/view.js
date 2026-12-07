@@ -16,6 +16,33 @@ export function button(text, data, className) {
   return node;
 }
 
+export function playCompletionConfetti(layer) {
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const colors = ["#16866a", "#2478cf", "#e2a108", "#dc4b71", "#8355d4", "#e66b24"];
+  const { clientWidth: width, clientHeight: height } = layer;
+  const pieces = Array.from({ length: 42 }, (_, i) => {
+    const piece = element("span", undefined, "confetti-piece");
+    const direction = i / 41;
+    const x = (direction - 0.5) * width * (0.58 + Math.random() * 0.36);
+    const rise = -(0.16 + Math.sin(Math.PI * direction) * 0.3) * height * (0.64 + Math.random() * 0.36);
+    const drop = (0.32 + Math.random() * 0.2) * height;
+    const spin = (i % 2 ? -1 : 1) * (260 + Math.random() * 650);
+    piece.style.backgroundColor = colors[i % colors.length];
+    piece.style.setProperty("--peak-x", `${x * 0.56}px`);
+    piece.style.setProperty("--peak-y", `${rise}px`);
+    piece.style.setProperty("--end-x", `${x}px`);
+    piece.style.setProperty("--end-y", `${drop}px`);
+    piece.style.setProperty("--spin", `${spin}deg`);
+    piece.style.animationDuration = `${1040 + Math.floor(Math.random() * 420)}ms`;
+    piece.style.animationDelay = `${Math.floor(Math.random() * 100)}ms`;
+    piece.addEventListener("animationend", () => piece.remove(), { once: true });
+    return piece;
+  });
+  layer.replaceChildren(...pieces);
+  // Remove pieces even if an animation was cancelled while the page was hidden.
+  setTimeout(() => { for (const piece of pieces) piece.remove(); }, 1700);
+}
+
 export const TOOLS = ["normal", "corner", "center", "color"];
 
 export function effectiveTool(base, { shift = false, center = false } = {}) {

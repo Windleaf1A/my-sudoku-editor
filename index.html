@@ -48,10 +48,15 @@
           <div aria-hidden="true" class="column-labels"></div>
           <div aria-hidden="true" class="row-labels"></div>
           <div id="board" class="board" role="group" aria-label="9 × 9 數獨盤面"></div>
+          <div id="completion-confetti" class="completion-confetti" aria-hidden="true"></div>
         </div>
         <div class="board-footer">
           <span id="board-status" class="board-status" data-status="progress" role="status">正在讀取題目…</span>
-          <button type="button" class="quiet" data-action="exports" id="export-action">複製與匯出</button>
+          <div class="button-row">
+            <button type="button" class="soft compact" data-action="check-solutions" id="check-solutions">檢查是否有解</button>
+            <output id="solution-result" for="check-solutions"></output>
+            <button type="button" class="quiet" data-action="exports" id="export-action">複製與匯出</button>
+          </div>
         </div>
         <div class="notice success" id="completion" hidden>
           <p id="completion-detail"></p>

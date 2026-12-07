@@ -712,6 +712,105 @@ async function exercisePuzzleNaming() {
   } finally { storage.close(); }
 }
 
+async function exerciseSolutionCheck() {
+  await loadFrame();
+  const win = frame.contentWindow;
+  const Worker = win.Worker;
+  let workerStarted = false;
+  let workerError = false;
+  win.Worker = class extends Worker {
+    constructor(url, options) {
+      super(url, options);
+      workerStarted = true;
+      this.addEventListener("error", () => { workerError = true; });
+    }
+  };
+  const result = () => text("#solution-result");
+  const start = () => click(action("check-solutions"));
+  const check = async label => { start(); await until(() => result() === label, `檢查結果顯示${label}`); };
+  await openPuzzle(EMPTY_PUZZLE);
+  await check("多解");
+  assert(workerStarted && !workerError, "瀏覽器透過背景執行緒檢查");
+  eq(stepCount(), "0 / 0 小步", "空白盤面的檢查不新增歷史");
+
+  await openPuzzle(EXAMPLE);
+  eq(result(), "", "換題時清除上一個結果");
+  await check("唯一解");
+  click(cell(2));
+  click(tool("center"));
+  pressDigit(7);
+  click(tool("corner"));
+  pressDigit(8);
+  click(tool("color"));
+  pressDigit(7);
+  eq(result(), "唯一解", "候選、角落及染色不使檢查結果失效");
+  const markedSteps = stepCount();
+  await check("唯一解");
+  eq(stepCount(), markedSteps, "檢查不新增盤面歷史");
+
+  start();
+  click(tool("normal"));
+  pressDigit(2);
+  eq(result(), "", "大數字改變時取消正在進行的舊檢查");
+  assert(!text("#board-status").includes("衝突"), "錯誤大數字未造成直接重複");
+  await check("無解");
+  click(`#history-panel ${action("review")}`);
+  click('[data-nav="first"]');
+  eq(result(), "", "覆盤換步不沿用另一盤面的結果");
+  await check("唯一解");
+  click("#review-edit");
+  click(cell(2));
+  pressDigit(2);
+  await check("無解");
+  click("#review-edit");
+  await check("唯一解");
+  click(action("leave-review"));
+  await check("無解");
+}
+
+async function exerciseCompletionConfetti() {
+  await loadFrame();
+  const win = frame.contentWindow;
+  const layer = () => get("#completion-confetti");
+  const fixture = completedFixture();
+  const reducedMotion = win.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  await openPuzzle(fixture.puzzle);
+  click(cell(0));
+  pressDigit(2);
+  assert(text("#board-status").includes("衝突") && !layer().childElementCount, "填滿但有衝突時不播放彩紙");
+  pressDigit(5);
+  eq(text("#board-status"), "已完成", "正確完成題目");
+  if (!reducedMotion) {
+    const piece = layer().firstElementChild;
+    assert(piece && layer().clientWidth > 0, "完成時在棋盤內生成彩紙");
+    eq(win.getComputedStyle(piece).animationName, "completion-confetti", "彩紙有動畫");
+    eq(win.getComputedStyle(layer()).pointerEvents, "none", "彩紙不攔截棋盤操作");
+    click(cell(0));
+    assert(layer().firstElementChild === piece, "再次渲染不重播當次彩紙");
+    await until(() => !layer().childElementCount, "動畫播完後清除彩紙", 2400);
+  } else assert(!layer().childElementCount, "系統已啟用減少動態效果，直接顯示完成狀態");
+  click(`#completion ${action("review")}`);
+  click(action("leave-review"));
+  assert(!layer().childElementCount, "返回已完成盤面不重播");
+
+  const matchMedia = win.matchMedia.bind(win);
+  try {
+    win.matchMedia = query => query === "(prefers-reduced-motion: reduce)" ? { matches: true } : matchMedia(query);
+    await openPuzzle(fixture.puzzle);
+    click(cell(0));
+    pressDigit(5);
+    eq(text("#board-status"), "已完成", "減少動態效果仍正常顯示完成");
+    assert(!layer().childElementCount, "減少動態效果時不新增彩紙");
+  } finally { win.matchMedia = matchMedia; }
+
+  const storage = await openStorage(indexedDB, testDb);
+  try { await importSession(serializeSession(fixture), storage); }
+  finally { storage.close(); }
+  await loadFrame();
+  eq(text("#board-status"), "已完成", "重新開啟已完成紀錄");
+  assert(!layer().childElementCount, "載入已完成紀錄時不重播彩紙");
+}
+
 async function exerciseActivePathExport() {
   const originalStorage = await openStorage(indexedDB, testDb);
   const name = `sudoku-main-only-${crypto.randomUUID()}`;
@@ -1055,6 +1154,8 @@ async function runTests() {
     ["覆盤暫編｜封存分支、復原重做、計時與已完成紀錄", exerciseReviewEditing],
     ["大步管理｜覆盤新增、在暫編更改、刪除與保存", exerciseCheckpointManagement],
     ["題目名稱｜匯入新題、盤面更名、題目歷史與重新載入", exercisePuzzleNaming],
+    ["解數檢查｜無解、唯一解、多解與覆盤", exerciseSolutionCheck],
+    ["解題完成彩紙｜無衝突才播放、減少動態效果與清理", exerciseCompletionConfetti],
     ["只匯出主幹｜五種匯出方式、回匯與原始分支保留", exerciseActivePathExport],
     ["手機寬度互動｜輸入、染色、高亮、方向鍵、大步、預覽與 SDN 匯入匯出", exerciseInterface],
     ["刪除全部解題紀錄｜取消、清空、阻擋舊分頁與重新開題", exerciseClearHistory],

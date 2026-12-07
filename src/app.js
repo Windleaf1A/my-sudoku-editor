@@ -5,7 +5,7 @@ import { activePath, audit, boardAt, changeCheckpoint, commit, createClock, crea
 import { importRecord, openStorage, serializeSession, sessionSummary } from "./storage.js";
 import { detectFormat, encodeSdn } from "./sdn.js";
 import { $, button, cellsAlongSegment, clearSelection, dateString, digitFromKey, effectiveTool, element, initBoard, isCandidateColor, moveIndex, normalDigitIntent,
-  OUTLINES, pressed, renderBoard, selectAll, selectCell, selectMark, timeString, viewFor } from "./view.js";
+  OUTLINES, playCompletionConfetti, pressed, renderBoard, selectAll, selectCell, selectMark, timeString, viewFor } from "./view.js";
 
 const cells = initBoard();
 const boardNode = $("board");
@@ -31,6 +31,7 @@ let reviewNoteKey;
 let modifiers = {};
 let boardDrag;
 let skipDragClick = false;
+let solutionCheck;
 const OUTLINE_KEY = "my-sudoku-editor:highlight-outline";
 let outline = readOutline();
 
@@ -73,6 +74,52 @@ function board() {
   if (isReviewEditing()) return review.draft.boards[review.draft.cursor];
   if (screen === "review") return boardAt(session, displayedPath(), review.index);
   return boardAt(session);
+}
+
+function clearStaleSolutionCheck(currentBoard) {
+  if (!solutionCheck || solutionCheck.values === boardString(currentBoard)) return;
+  solutionCheck.worker?.terminate();
+  solutionCheck = undefined;
+  $("check-solutions").disabled = false;
+  $("solution-result").textContent = "";
+}
+
+function checkSolutions() {
+  const check = { values: boardString(board()) };
+  solutionCheck = check;
+  const control = $("check-solutions");
+  const result = $("solution-result");
+  control.disabled = true;
+  result.textContent = "檢查中…";
+
+  function finish(count) {
+    check.worker?.terminate();
+    check.worker = undefined;
+    if (solutionCheck !== check) return;
+    result.textContent = ["無解", "唯一解", "多解"][count] ?? "檢查失敗，請再試一次。";
+    control.disabled = false;
+  }
+
+  async function checkOnPage() {
+    check.worker?.terminate();
+    check.worker = undefined;
+    try {
+      const { countSolutions } = await import("./solution-check.js");
+      if (solutionCheck === check) finish(countSolutions(check.values));
+    } catch { finish(null); }
+  }
+
+  try {
+    const url = new URL("./solution-check.js", import.meta.url);
+    url.search = new URL(import.meta.url).search;
+    check.worker = new Worker(url, { type: "module" });
+    check.worker.onmessage = event => finish(event.data);
+    check.worker.onerror = event => {
+      event.preventDefault();
+      checkOnPage();
+    };
+    check.worker.postMessage(check.values);
+  } catch { checkOnPage(); }
 }
 const displayButtons = [...document.querySelectorAll("[data-display]")];
 const toolButtons = [...document.querySelectorAll("[data-tool]")];
@@ -138,6 +185,7 @@ function enterSession(item, nextScreen = "solve") {
   if (session === item) stamp();
   else if (session) pause("switch-session", true);
   clock.reset();
+  $("completion-confetti").replaceChildren();
   session = item;
   sessions.set(item.id, item);
   screen = nextScreen;
@@ -177,6 +225,7 @@ function apply(action) {
   if (!commit(session, action, stamp())) return false;
   if (session.completedAt) clock.reset();
   save();
+  if (session.completedAt) playCompletionConfetti($("completion-confetti"));
   return true;
 }
 
@@ -536,6 +585,7 @@ function renderReview() {
 function render() {
   if (!session) return;
   const currentBoard = board();
+  clearStaleSolutionCheck(currentBoard);
   const conflicts = findConflicts(currentBoard);
   const path = activePath(session);
   $("heading").textContent = isReviewEditing() ? "覆盤暫編" : { solve: "解題盤面", editor: "編輯題目", review: "覆盤盤面" }[screen];
@@ -554,6 +604,8 @@ function render() {
   status.textContent = conflicts.size ? `${conflicts.size} 格數字衝突`
     : complete ? "已完成" : `${currentBoard.filter(cell => cell.value !== null).length} / 81 格已填`;
   $("completion").hidden = !complete;
+  const confetti = $("completion-confetti");
+  if (!complete && confetti.hasChildNodes()) confetti.replaceChildren();
   if (complete) {
     const actualMs = Date.parse(session.completedAt) - Date.parse(session.startedAt);
     $("completion-detail").textContent = `有效時間 ${timeString(session.completedElapsedMs)} · 實際經過 ${timeString(actualMs)} · ${path.cursor} 小步 · ${path.checkpoints.length} 大步`;
@@ -1146,6 +1198,7 @@ const actions = {
   start: () => newSession(boardString(draft), $("draft-name").value),
   library: openLibrary,
   settings: openSettings,
+  "check-solutions": checkSolutions,
   exports: openExports,
   "copy-puzzle": () => copy(session.puzzle, "原始題目"),
   "copy-board": () => copy(boardString(board()), "盤面大數字"),
