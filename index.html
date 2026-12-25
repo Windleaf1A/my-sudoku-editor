@@ -20,7 +20,7 @@
         <button type="button" data-action="import">匯入題目</button>
         <button type="button" data-action="new">新題</button>
         <button type="button" data-action="library">題目歷史</button>
-        <button type="button" data-action="settings" class="quiet">設定與快捷鍵</button>
+        <button type="button" data-action="settings" class="quiet" aria-label="設定與快捷鍵">設定<span class="settings-detail">與快捷鍵</span></button>
       </nav>
     </div>
   </header>
@@ -79,10 +79,10 @@
 
         <section class="control-card" id="solve-panel">
           <h2>解題工具</h2>
-          <div class="tools" aria-label="解題工具">
+          <div class="tools" role="group" aria-label="解題工具">
             <button type="button" data-tool="normal"><span>大數字</span><kbd>N</kbd></button>
             <button type="button" data-tool="corner"><span>角落</span><kbd>K</kbd></button>
-            <button type="button" data-tool="center"><span>中央／候選</span><kbd>C</kbd></button>
+            <button type="button" data-tool="center"><span>中央<span class="tool-label-divider">／</span>候選</span><kbd>C</kbd></button>
             <button type="button" data-tool="color"><span>染色</span><kbd>G</kbd></button>
           </div>
           <div class="tool-options" id="tool-options">
@@ -101,7 +101,7 @@
               <p id="tool-hint" class="hint"></p>
               <button type="button" data-action="clear-highlight" id="clear-highlight" class="quiet compact">清除高亮</button>
             </div>
-            <div id="digits" class="digits" aria-label="數字面板"></div>
+            <div id="digits" class="digits" role="group" aria-label="數字面板"></div>
             <div id="selection-actions" class="button-row tool-actions">
               <button type="button" data-action="clear" id="clear-entry">清除</button>
               <button type="button" data-action="select-all" id="select-all">全選</button>

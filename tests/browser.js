@@ -221,13 +221,13 @@ async function exerciseSelection() {
   click(cell(0));
   const before = stepCount();
   const selected = () => [...doc().querySelectorAll("#board [aria-pressed='true']")].map(node => Number(node.dataset.cell));
-  click("#board-meta");
+  click("#heading");
   eq(selected(), [], "點棋盤外取消選取");
   assert(!pressed(digit(7)), "點棋盤外清除數字高亮");
   eq(stepCount(), before, "取消選取不新增歷史");
   click(digit(7));
   assert(pressed(digit(7)), "可在無選取時高亮");
-  click("#board-meta");
+  click("#heading");
   assert(!pressed(digit(7)), "無選取時點棋盤外仍清除高亮");
 
   const cmdClick = i => get(cell(i)).dispatchEvent(new frame.contentWindow.MouseEvent("click", { bubbles: true, metaKey: true }));
@@ -878,7 +878,6 @@ async function exerciseActivePathExport() {
 
 async function exerciseInterface() {
   await loadFrame();
-  assert(doc().documentElement.scrollWidth <= frame.clientWidth + 1, "390px 不出現橫向捲動");
   click(action("import"));
   get("#puzzle-input").value = EXAMPLE.slice(1);
   key("a", "KeyA", { ctrlKey: true });
@@ -888,6 +887,24 @@ async function exerciseInterface() {
   click(`#dialog ${action("close-dialog")}`);
   await openPuzzle(EMPTY_PUZZLE);
   click('[data-display="notes"]');
+
+  try {
+    for (const [width, height] of [[320, 568], [390, 667]]) {
+      frame.style.width = `${width}px`;
+      frame.style.height = `${height}px`;
+      assert(doc().documentElement.scrollWidth <= frame.clientWidth + 1, `${width}px 不出現橫向捲動`);
+      const keys = [...doc().querySelectorAll("#digits button")].map(node => node.getBoundingClientRect());
+      const first = keys[0];
+      const board = get("#board").getBoundingClientRect();
+      const display = get("#display-panel").getBoundingClientRect();
+      assert(keys.length === 9 && keys.every(key => key.top === first.top && key.height >= 44), `${width}px 數字鍵排成一列且方便觸控`);
+      assert(board.bottom < first.top && first.bottom <= height, `${width}px 棋盤和數字鍵同時出現在首屏`);
+      assert(first.bottom < display.top, `${width}px 數字鍵在候選顯示設定之前`);
+    }
+  } finally {
+    frame.style.removeProperty("width");
+    frame.style.removeProperty("height");
+  }
 
   eq(get("#solve-panel").querySelectorAll("[data-tool]").length, 4, "四個主工具");
   click(digit(7));
